@@ -1124,9 +1124,44 @@ fn test_stage2_batched_prefill_and_decode_golden_cosine_parity() {
             .decode_step(&mut ctx_p, &weights)
             .expect("direct decode");
         let decode_cos = cosine_of(ctx_p.logits(), &ref_decode);
+        // On A100 IME (`has_ime()`), M=4 prefill routes via `RepackedWeight` + `QuantizedActQ8`,
+        // compounding `QuantizedActQ8` prefill KV rounding with `Q8K` decode (`>= 0.9998` vs `f32`).
+        #[cfg(all(feature = "with-kernels", not(miri)))]
+        let direct_e2e_min = if jero_kernels_rvv::ime::should_use_ime_for_batch(4) {
+            0.9998
+        } else {
+            0.9999
+        };
+        #[cfg(any(not(feature = "with-kernels"), miri))]
+        let direct_e2e_min = 0.9999;
         assert!(
-            decode_cos >= 0.9999,
-            "{quant:?} E2E prefill+decode golden cosine={decode_cos} < 0.9999"
+            decode_cos >= direct_e2e_min,
+            "{quant:?} E2E prefill+decode golden cosine={decode_cos} < {direct_e2e_min}"
+        );
+
+        // Also exercise the cached `RepackedWeight` + `QuantizedActQ8` M=4 prefill path on every
+        // host/target so A100 IME Q8-prefill + Q8K-decode compounding stays covered in CI.
+        let mut cache = MistralLayerCache::new();
+        let mut kv_c = vec![0.0_f32; 2 * 8 * (2 * 64)];
+        let mut logits_c = vec![0.0_f32; recipe.vocab_size];
+        let mut ctx_c =
+            ExecutionContext::new(&[0_u32, 1, 2, 3], 8, &mut logits_c, &mut kv_c).unwrap();
+        recipe
+            .prefill_step_with_cache(&mut ctx_c, &weights, &mut cache)
+            .expect("cached repacked prefill M=4");
+        let cached_prefill_cos = cosine_of(ctx_c.logits(), &ref_prefill);
+        assert!(
+            cached_prefill_cos >= 0.9999,
+            "{quant:?} cached M=4 prefill golden cosine={cached_prefill_cos} < 0.9999"
+        );
+        ctx_c.prepare_decode(2).unwrap();
+        recipe
+            .decode_step_with_cache(&mut ctx_c, &weights, &mut cache)
+            .expect("cached decode");
+        let cached_decode_cos = cosine_of(ctx_c.logits(), &ref_decode);
+        assert!(
+            cached_decode_cos >= 0.9998,
+            "{quant:?} cached E2E prefill+decode golden cosine={cached_decode_cos} < 0.9998"
         );
     }
 }

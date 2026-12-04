@@ -17,9 +17,9 @@ use crate::{MistralRecipe, RopeScalingConfig, route_top2_experts};
 
 /// Asserts logit parity against an `f32`-activation scalar reference.
 ///
-/// Exact float formats (`F32`, `F16`, `BF16`) and non-`riscv64`/Miri `DirectFallback`
-/// runs must match within `< 1e-3`. With `with-kernels` enabled, quantized
-/// dense projections (and `DirectFallback` matvec kernels on `riscv64`) dynamically
+/// Exact float formats (`F32`, `F16`, `BF16`) and `--no-default-features`/Miri
+/// `DirectFallback` runs must match within `< 1e-3`. With `with-kernels` enabled
+/// (outside Miri), quantized `DirectFallback` and repacked projections both
 /// quantize activations to `Q8`, so normalized delta (`< 2e-2`) and cosine
 /// similarity (`> 0.999`) are verified alongside strict `< 1e-3` scalar parity.
 fn assert_logits_parity(
@@ -1035,11 +1035,7 @@ fn test_non_k_quants_and_square_matrix_disambiguation_miri() {
     recipe
         .decode_step_with_cache(&mut ctx_fb, &weights, &mut fb_cache)
         .expect("fallback decode");
-    let strict_fallback = !cfg!(all(
-        target_arch = "riscv64",
-        feature = "with-kernels",
-        not(miri)
-    ));
+    let strict_fallback = !cfg!(all(feature = "with-kernels", not(miri)));
     assert_logits_parity(
         "Q4_0 DirectFallback path",
         QuantType::Q4_0,
@@ -1188,11 +1184,7 @@ fn test_mixtral_router_matvec_packed_3d_vs_split_2d_experts_miri() {
     recipe
         .prefill_step_with_cache(&mut ctx_fb, &w_packed, &mut fb_cache)
         .expect("fallback moe prefill");
-    let strict_fallback = !cfg!(all(
-        target_arch = "riscv64",
-        feature = "with-kernels",
-        not(miri)
-    ));
+    let strict_fallback = !cfg!(all(feature = "with-kernels", not(miri)));
     assert_logits_parity(
         "Mixtral MoE DirectFallback path",
         quant,

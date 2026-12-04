@@ -877,11 +877,7 @@ fn test_all_admitted_quants_and_square_matrix_disambiguation_parity() {
         recipe
             .decode_step_with_cache(&mut ctx_fb, &weights, &mut fb_cache)
             .expect("fallback decode");
-        let strict_fallback = !cfg!(all(
-            target_arch = "riscv64",
-            feature = "with-kernels",
-            not(miri)
-        ));
+        let strict_fallback = !cfg!(all(feature = "with-kernels", not(miri)));
         assert_logits_parity(
             "256x256 DirectFallback path",
             quant,
@@ -1017,11 +1013,7 @@ fn verify_mixtral_parity_outputs(
     recipe
         .prefill_step_with_cache(&mut ctx_fb, w_packed, &mut fb_cache)
         .expect("fallback moe prefill");
-    let strict_fallback = !cfg!(all(
-        target_arch = "riscv64",
-        feature = "with-kernels",
-        not(miri)
-    ));
+    let strict_fallback = !cfg!(all(feature = "with-kernels", not(miri)));
     assert_logits_parity(
         "Mixtral 256x256 MoE DirectFallback path",
         quant,
@@ -1077,4 +1069,64 @@ fn test_from_gguf_mistral3_5120_4096_decoupled_q_tensor() {
             original_max_position_embeddings: 8192,
         })
     );
+}
+
+#[test]
+fn test_stage2_batched_prefill_and_decode_golden_cosine_parity() {
+    let mut recipe = MistralRecipe::new().with_sliding_window(None);
+    recipe.num_layers = 1;
+    recipe.hidden_dim = 256;
+    recipe.ffn_dim = 256;
+    recipe.n_heads_q = 4;
+    recipe.n_heads_kv = 2;
+    recipe.head_dim = 64;
+    recipe.vocab_size = 4;
+
+    for quant in [
+        QuantType::F16,
+        QuantType::BF16,
+        QuantType::Q4_0,
+        QuantType::Q4_K_M,
+        QuantType::Q5_K,
+        QuantType::Q6_K,
+        QuantType::Q8_0,
+    ] {
+        let weights = build_dense_weights(&recipe, quant, false);
+        let ref_prefill = reference_forward_sequence(&recipe, &[0_u32, 1, 2, 3], &weights);
+        let mut kv_p = vec![0.0_f32; 2 * 8 * (2 * 64)];
+        let mut logits_p = vec![0.0_f32; recipe.vocab_size];
+        let mut ctx_p =
+            ExecutionContext::new(&[0_u32, 1, 2, 3], 8, &mut logits_p, &mut kv_p).unwrap();
+        recipe
+            .prefill_step(&mut ctx_p, &weights)
+            .expect("batched prefill M=4");
+
+        let cosine_of = |a: &[f32], b: &[f32]| {
+            let mut dot = 0.0_f64;
+            let mut na = 0.0_f64;
+            let mut nb = 0.0_f64;
+            for (&x, &y) in a.iter().zip(b) {
+                dot += f64::from(x) * f64::from(y);
+                na += f64::from(x) * f64::from(x);
+                nb += f64::from(y) * f64::from(y);
+            }
+            dot / (na.sqrt() * nb.sqrt()).max(1e-12)
+        };
+        let prefill_cos = cosine_of(ctx_p.logits(), &ref_prefill);
+        assert!(
+            prefill_cos >= 0.9999,
+            "{quant:?} M=4 prefill golden cosine={prefill_cos} < 0.9999"
+        );
+
+        let ref_decode = reference_forward_sequence(&recipe, &[0_u32, 1, 2, 3, 2], &weights);
+        ctx_p.prepare_decode(2).unwrap();
+        recipe
+            .decode_step(&mut ctx_p, &weights)
+            .expect("direct decode");
+        let decode_cos = cosine_of(ctx_p.logits(), &ref_decode);
+        assert!(
+            decode_cos >= 0.9999,
+            "{quant:?} E2E prefill+decode golden cosine={decode_cos} < 0.9999"
+        );
+    }
 }

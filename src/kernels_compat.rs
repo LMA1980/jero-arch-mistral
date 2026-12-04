@@ -8,9 +8,16 @@ use jero_core::{K3Error, QuantType, TensorView};
 pub use jero_kernels_rvv::RopeScalingConfig;
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    AttentionMaskConfig, BaselineKernel, VectorKernel, bf16_to_f32_finite, dequantize_token_row,
-    f16_to_f32_finite, gqa_causal_attention_prefill_f32, gqa_causal_attention_with_scratch_f32,
-    swiglu_f32, vec_dot_bf16, vec_dot_f16, vec_dot_q4_0, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
+    AttentionMaskConfig, BaselineKernel, BlockQ8_0, BlockQ8K, VectorKernel,
+    bf16_to_f32_finite_fast, dequantize_token_row, f16_to_f32_finite_fast,
+    gqa_causal_attention_prefill_f32, gqa_causal_attention_with_scratch_f32, swiglu_f32,
+    vec_dot_bf16, vec_dot_f16, vec_dot_q4_0, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
+};
+#[cfg(all(feature = "with-kernels", not(miri)))]
+use jero_kernels_rvv::{
+    QuantizedInputQ8_0, QuantizedInputQ8K, gemv_q4_0_q8_0, gemv_q4_k_q8_k, gemv_q5_k_q8_k,
+    gemv_q6_k_q8_k, gemv_q8_0_q8_0, matmul_quant_parallel, matvec_prequant_q4_0,
+    matvec_prequant_q4_k, matvec_prequant_q5_k, matvec_prequant_q6_k, matvec_prequant_q8_0,
 };
 
 /// Rotary position embedding scaling configurations.
@@ -318,12 +325,24 @@ pub(crate) fn slice_tensor_rows_bytes<'a>(
     Ok(&raw[byte_start..byte_end])
 }
 
+#[cfg(all(feature = "with-kernels", not(miri)))]
+std::thread_local! {
+    static TL_Q8_0_INPUT: std::cell::RefCell<QuantizedInputQ8_0> =
+        std::cell::RefCell::new(QuantizedInputQ8_0::new());
+    static TL_Q8_K_INPUT: std::cell::RefCell<QuantizedInputQ8K> =
+        std::cell::RefCell::new(QuantizedInputQ8K::new());
+}
+
 /// Executes a row-parallel zero-allocation `M = 1` matrix-vector product `output = weights * input`
-/// across up to `partitions` `WorkerPool` / `rayon` row slices.
-pub(crate) fn matvec_tensor_rows_parallel(
+/// across up to `partitions` `WorkerPool` / `rayon` row slices, reusing caller-provided `Q8` blocks
+/// when available so `Q/K/V`, `gate/up`, and active `MoE` experts share a single activation quantize.
+#[cfg(feature = "with-kernels")]
+pub(crate) fn matvec_tensor_prequant_rows_parallel(
     output: &mut [f32],
     weights: &TensorView<'_>,
     input: &[f32],
+    small_blocks: Option<&[BlockQ8_0]>,
+    super_blocks: Option<&[BlockQ8K]>,
     partitions: usize,
 ) -> Result<(), K3Error> {
     let expected_rows = output.len();
@@ -337,6 +356,64 @@ pub(crate) fn matvec_tensor_rows_parallel(
     }
     let (rows, cols) = resolve_2d_dims(weights, expected_rows, expected_cols)?;
     let _ = slice_tensor_rows_bytes(weights, rows, cols, 0, rows)?;
+
+    #[cfg(not(miri))]
+    match weights.quant() {
+        QuantType::F16 => return vec_dot_f16(output, weights, input),
+        QuantType::BF16 => return vec_dot_bf16(output, weights, input),
+        QuantType::Q4_0 | QuantType::Q8_0 if cols % 32 == 0 => {
+            if let Some(q8) = small_blocks {
+                return match weights.quant() {
+                    QuantType::Q4_0 => gemv_q4_0_q8_0(output, weights, q8),
+                    QuantType::Q8_0 => gemv_q8_0_q8_0(output, weights, q8),
+                    _ => unreachable!(),
+                };
+            }
+            return TL_Q8_0_INPUT.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                guard.quantize_into(input)?;
+                match weights.quant() {
+                    QuantType::Q4_0 => matvec_prequant_q4_0(output, weights, &guard),
+                    QuantType::Q8_0 => matvec_prequant_q8_0(output, weights, &guard),
+                    _ => unreachable!(),
+                }
+            });
+        }
+        QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K if cols % 256 == 0 => {
+            if let Some(q8k) = super_blocks {
+                return match weights.quant() {
+                    QuantType::Q4_K_M => gemv_q4_k_q8_k(output, weights, q8k),
+                    QuantType::Q5_K => gemv_q5_k_q8_k(output, weights, q8k),
+                    QuantType::Q6_K => gemv_q6_k_q8_k(output, weights, q8k),
+                    _ => unreachable!(),
+                };
+            }
+            return TL_Q8_K_INPUT.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                guard.quantize_into(input)?;
+                match weights.quant() {
+                    QuantType::Q4_K_M => matvec_prequant_q4_k(output, weights, &guard),
+                    QuantType::Q5_K => matvec_prequant_q5_k(output, weights, &guard),
+                    QuantType::Q6_K => matvec_prequant_q6_k(output, weights, &guard),
+                    _ => unreachable!(),
+                }
+            });
+        }
+        _ => {}
+    }
+
+    let _ = (small_blocks, super_blocks);
+    matvec_tensor_partitioned_fallback(output, weights, input, rows, cols, partitions)
+}
+
+fn matvec_tensor_partitioned_fallback(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+    rows: usize,
+    cols: usize,
+    partitions: usize,
+) -> Result<(), K3Error> {
     for_each_row_partition(output, partitions, 8, &|row_start, out_slice| {
         let raw_sub = slice_tensor_rows_bytes(weights, rows, cols, row_start, out_slice.len())?;
         let sub_shape = [cols, out_slice.len()];
@@ -344,6 +421,35 @@ pub(crate) fn matvec_tensor_rows_parallel(
             TensorView::from_bytes(weights.name(), weights.quant(), &sub_shape, 0, raw_sub)?;
         matvec_tensor(out_slice, &sub_tv, input)
     })
+}
+
+/// Executes a row-parallel zero-allocation `M = 1` matrix-vector product `output = weights * input`
+/// across up to `partitions` `WorkerPool` / `rayon` row slices.
+pub(crate) fn matvec_tensor_rows_parallel(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    input: &[f32],
+    partitions: usize,
+) -> Result<(), K3Error> {
+    #[cfg(feature = "with-kernels")]
+    {
+        matvec_tensor_prequant_rows_parallel(output, weights, input, None, None, partitions)
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        let expected_rows = output.len();
+        let expected_cols = input.len();
+        if expected_rows == 0 || expected_cols == 0 {
+            return Err(tensor_bounds_err(
+                weights,
+                0,
+                "row-parallel matvec dimensions must be non-zero",
+            ));
+        }
+        let (rows, cols) = resolve_2d_dims(weights, expected_rows, expected_cols)?;
+        let _ = slice_tensor_rows_bytes(weights, rows, cols, 0, rows)?;
+        matvec_tensor_partitioned_fallback(output, weights, input, rows, cols, partitions)
+    }
 }
 
 /// Executes a batched 2D matrix multiplication `output[M, rows] = input[M, cols] * weights[rows, cols]^T`
@@ -389,6 +495,29 @@ pub(crate) fn matmul_tensor(
 
     #[cfg(feature = "with-kernels")]
     {
+        if !matches!(
+            weights.quant(),
+            QuantType::F16
+                | QuantType::BF16
+                | QuantType::Q4_0
+                | QuantType::Q4_K_M
+                | QuantType::Q5_K
+                | QuantType::Q6_K
+                | QuantType::Q8_0
+        ) {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: "mistral".to_owned(),
+                reason: format!(
+                    "unsupported quant type {} for matrix '{}'",
+                    weights.quant().as_str(),
+                    weights.name()
+                ),
+            });
+        }
+        #[cfg(not(miri))]
+        if m > 1 {
+            return matmul_quant_parallel(output, weights, input, m);
+        }
         for t in 0..m {
             let x_row = &input[t * cols..(t + 1) * cols];
             let out_row = &mut output[t * rows..(t + 1) * rows];
@@ -402,16 +531,7 @@ pub(crate) fn matmul_tensor(
                 QuantType::Q5_K => vec_dot_q5_k(out_row, weights, x_row)?,
                 QuantType::Q6_K => vec_dot_q6_k(out_row, weights, x_row)?,
                 QuantType::Q8_0 => vec_dot_q8_0(out_row, weights, x_row)?,
-                other => {
-                    return Err(K3Error::CapabilityMismatch {
-                        architecture: "mistral".to_owned(),
-                        reason: format!(
-                            "unsupported quant type {} for matrix '{}'",
-                            other.as_str(),
-                            weights.name()
-                        ),
-                    });
-                }
+                _ => unreachable!(),
             }
         }
         Ok(())
@@ -795,7 +915,7 @@ pub(crate) fn dot_f32_compat(a: &[f32], b: &[f32]) -> f32 {
 fn f16_to_f32_compat(bits: u16) -> f32 {
     #[cfg(feature = "with-kernels")]
     {
-        f16_to_f32_finite(bits)
+        f16_to_f32_finite_fast(bits)
     }
     #[cfg(not(feature = "with-kernels"))]
     {
@@ -807,7 +927,7 @@ fn f16_to_f32_compat(bits: u16) -> f32 {
 fn bf16_to_f32_compat(bits: u16) -> f32 {
     #[cfg(feature = "with-kernels")]
     {
-        bf16_to_f32_finite(bits)
+        bf16_to_f32_finite_fast(bits)
     }
     #[cfg(not(feature = "with-kernels"))]
     {

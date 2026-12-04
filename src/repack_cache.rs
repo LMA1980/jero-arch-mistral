@@ -13,11 +13,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(not(feature = "with-kernels"))]
 use jero_core::TensorShape;
 use jero_core::{K3Error, ModelWeights, QuantType, ScratchScope, ScratchWorkspace, TensorView};
+#[cfg(all(feature = "with-kernels", not(miri)))]
+use jero_kernels_rvv::{BlockQ8_0, BlockQ8K, quantize_row_q8_0_f32, quantize_row_q8_k};
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{QuantizedActQ8, QuantizedActQ8View, RepackedWeight, gemm_repacked_rows};
 
 #[cfg(feature = "with-kernels")]
 use crate::kernels_compat::for_each_row_partition;
+#[cfg(all(feature = "with-kernels", not(miri)))]
+use crate::kernels_compat::matvec_tensor_prequant_rows_parallel;
 #[cfg(not(feature = "with-kernels"))]
 use crate::kernels_compat::{
     aligned_partition_mid, bf16_to_f32_portable, decode_quant_row_portable, dot_f32_compat,
@@ -579,6 +583,63 @@ impl PortableAlignedMatrix {
     }
 }
 
+#[cfg(all(feature = "with-kernels", not(miri)))]
+/// # Safety
+/// Caller must ensure `T` is plain data where an all-zero bit pattern is valid and `align_of::<T>() <= 128`.
+#[expect(
+    clippy::mut_from_ref,
+    reason = "carves disjoint aligned sub-slice from interior-mutable ScratchScope arena"
+)]
+unsafe fn alloc_zeroed_q8_slice_in_scope<'a, T>(
+    scope: &'a ScratchScope<'_>,
+    blocks: usize,
+) -> Result<&'a mut [T], K3Error> {
+    debug_assert!(align_of::<T>() <= 128);
+    debug_assert_eq!(size_of::<T>() % align_of::<T>(), 0);
+    if blocks == 0 {
+        return Ok(&mut []);
+    }
+    let req_bytes = blocks.saturating_mul(size_of::<T>());
+    let raw = scope.alloc_u8(req_bytes)?;
+    raw.fill(0);
+    let ptr = raw.as_mut_ptr().cast::<T>();
+    // SAFETY: `raw` is 128-byte aligned, zero-initialized, covers `blocks * size_of::<T>()` bytes,
+    // and caller guarantees all-zero bit pattern is valid for `T`.
+    Ok(unsafe { core::slice::from_raw_parts_mut(ptr, blocks) })
+}
+
+#[cfg(all(feature = "with-kernels", not(miri)))]
+#[expect(
+    clippy::mut_from_ref,
+    reason = "carves disjoint aligned sub-slice from interior-mutable ScratchScope arena"
+)]
+fn alloc_q8_0_blocks_in_scope<'a>(
+    scope: &'a ScratchScope<'_>,
+    blocks: usize,
+) -> Result<&'a mut [BlockQ8_0], K3Error> {
+    const _: () = assert!(align_of::<BlockQ8_0>() <= 128);
+    const _: () = assert!(size_of::<BlockQ8_0>() == 36);
+    const _: () = assert!(size_of::<BlockQ8_0>() % align_of::<BlockQ8_0>() == 0);
+    // SAFETY: `BlockQ8_0` is #[repr(C)] plain scalars with no padding bytes.
+    unsafe { alloc_zeroed_q8_slice_in_scope(scope, blocks) }
+}
+
+#[cfg(all(feature = "with-kernels", not(miri)))]
+#[expect(
+    clippy::mut_from_ref,
+    reason = "carves disjoint aligned sub-slice from interior-mutable ScratchScope arena"
+)]
+fn alloc_q8_k_blocks_in_scope<'a>(
+    scope: &'a ScratchScope<'_>,
+    blocks: usize,
+) -> Result<&'a mut [BlockQ8K], K3Error> {
+    const _: () = assert!(align_of::<BlockQ8K>() <= 128);
+    const _: () = assert!(size_of::<BlockQ8K>() == 292);
+    const _: () = assert!(size_of::<BlockQ8K>() % align_of::<BlockQ8K>() == 0);
+    // SAFETY: `BlockQ8K` is #[repr(C)] plain scalars with no padding bytes.
+    unsafe { alloc_zeroed_q8_slice_in_scope(scope, blocks) }
+}
+
 /// Reusable decode-step GEMV scratch buffers carved once per step from [`ScratchScope`].
 #[derive(Debug)]
 pub(crate) struct DecodeGemvScratch<'a> {
@@ -586,18 +647,19 @@ pub(crate) struct DecodeGemvScratch<'a> {
     portable_raw: &'a mut [u8],
     #[cfg(not(feature = "with-kernels"))]
     portable_f32: &'a mut [f32],
-    #[cfg(feature = "with-kernels")]
-    _marker: core::marker::PhantomData<&'a mut [u8]>,
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    q8_0: &'a mut [BlockQ8_0],
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    q8_k: &'a mut [BlockQ8K],
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    valid_q8_0_len: usize,
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    valid_q8_k_len: usize,
+    #[cfg(all(feature = "with-kernels", miri))]
+    _miri_marker: core::marker::PhantomData<&'a mut ()>,
 }
 
 impl<'a> DecodeGemvScratch<'a> {
-    #[cfg_attr(
-        feature = "with-kernels",
-        expect(
-            clippy::unnecessary_wraps,
-            reason = "portable branch checks capacity overflow and returns Result"
-        )
-    )]
     pub(crate) fn new_in_scope(
         scope: &'a ScratchScope<'_>,
         max_cols: usize,
@@ -631,13 +693,60 @@ impl<'a> DecodeGemvScratch<'a> {
                 portable_f32: scope.alloc_f32(f32_len)?,
             })
         }
-        #[cfg(feature = "with-kernels")]
+        #[cfg(all(feature = "with-kernels", not(miri)))]
+        {
+            let _ = partitions;
+            let q8_0 = alloc_q8_0_blocks_in_scope(scope, max_cols / 32)?;
+            let q8_k = alloc_q8_k_blocks_in_scope(scope, max_cols / 256)?;
+            Ok(Self {
+                q8_0,
+                q8_k,
+                valid_q8_0_len: 0,
+                valid_q8_k_len: 0,
+            })
+        }
+        #[cfg(all(feature = "with-kernels", miri))]
         {
             let _ = (scope, max_cols, partitions);
             Ok(Self {
-                _marker: core::marker::PhantomData,
+                _miri_marker: core::marker::PhantomData,
             })
         }
+    }
+
+    #[cfg_attr(any(not(feature = "with-kernels"), miri), allow(clippy::unused_self))]
+    pub(crate) fn invalidate(&mut self) {
+        #[cfg(all(feature = "with-kernels", not(miri)))]
+        {
+            self.valid_q8_0_len = 0;
+            self.valid_q8_k_len = 0;
+        }
+    }
+
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    fn ensure_q8_0(&mut self, x: &[f32]) -> Result<Option<&[BlockQ8_0]>, K3Error> {
+        let blocks = x.len() / 32;
+        if blocks == 0 || x.len() % 32 != 0 || blocks > self.q8_0.len() {
+            return Ok(None);
+        }
+        if self.valid_q8_0_len != x.len() {
+            quantize_row_q8_0_f32(x, &mut self.q8_0[..blocks])?;
+            self.valid_q8_0_len = x.len();
+        }
+        Ok(Some(&self.q8_0[..blocks]))
+    }
+
+    #[cfg(all(feature = "with-kernels", not(miri)))]
+    fn ensure_q8_k(&mut self, x: &[f32]) -> Result<Option<&[BlockQ8K]>, K3Error> {
+        let blocks = x.len() / 256;
+        if blocks == 0 || x.len() % 256 != 0 || blocks > self.q8_k.len() {
+            return Ok(None);
+        }
+        if self.valid_q8_k_len != x.len() {
+            quantize_row_q8_k(x, &mut self.q8_k[..blocks])?;
+            self.valid_q8_k_len = x.len();
+        }
+        Ok(Some(&self.q8_k[..blocks]))
     }
 }
 
@@ -1040,6 +1149,7 @@ pub struct MistralLayerCache {
     decode_scratch: ScratchWorkspace,
     layer_keys: Option<Arc<Vec<LayerTensorKeys>>>,
     key_geometry: Option<(usize, usize)>,
+    prefer_direct_rvv: bool,
     stats: MistralCacheStats,
 }
 
@@ -1066,7 +1176,45 @@ impl MistralLayerCache {
             decode_scratch,
             layer_keys: None,
             key_geometry: None,
+            prefer_direct_rvv: false,
             stats: MistralCacheStats::default(),
+        }
+    }
+
+    /// Configures whether shared-cache trait paths prefer zero-repack direct RVV/matmul kernels
+    /// on non-IME hardware (`X100`) and small batches (`M < 4`).
+    #[must_use]
+    pub(crate) const fn with_prefer_direct_rvv(mut self, prefer: bool) -> Self {
+        self.prefer_direct_rvv = prefer;
+        self
+    }
+
+    /// Returns `true` when batched prefill of length `m` should use repacked `8x16` storage.
+    #[must_use]
+    pub(crate) fn uses_repacked_for_batch(&self, m: usize) -> bool {
+        if self.max_repacked_bytes == 0 {
+            return false;
+        }
+        if self.prefer_direct_rvv {
+            #[cfg(all(feature = "with-kernels", not(miri)))]
+            {
+                return jero_kernels_rvv::ime::should_use_ime_for_batch(m);
+            }
+            #[cfg(any(not(feature = "with-kernels"), miri))]
+            {
+                let _ = m;
+                return true;
+            }
+        }
+        #[cfg(all(feature = "with-kernels", not(miri)))]
+        {
+            let _ = m;
+            true
+        }
+        #[cfg(any(not(feature = "with-kernels"), miri))]
+        {
+            let _ = m;
+            true
         }
     }
 
@@ -1384,6 +1532,41 @@ impl MistralLayerCache {
         )
     }
 
+    #[cfg_attr(
+        any(not(feature = "with-kernels"), miri),
+        allow(clippy::needless_pass_by_value)
+    )]
+    pub(crate) fn matvec_view_with_scratch(
+        tensor: &TensorView<'_>,
+        output: &mut [f32],
+        input: &[f32],
+        pool: Option<&mut DecodeGemvScratch<'_>>,
+        partitions: usize,
+    ) -> Result<(), K3Error> {
+        #[cfg(all(feature = "with-kernels", not(miri)))]
+        if let Some(scratch) = pool {
+            return match tensor.quant() {
+                QuantType::Q4_0 | QuantType::Q8_0 => {
+                    let q8 = scratch.ensure_q8_0(input)?;
+                    matvec_tensor_prequant_rows_parallel(
+                        output, tensor, input, q8, None, partitions,
+                    )
+                }
+                QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K => {
+                    let q8k = scratch.ensure_q8_k(input)?;
+                    matvec_tensor_prequant_rows_parallel(
+                        output, tensor, input, None, q8k, partitions,
+                    )
+                }
+                _ => matvec_tensor_prequant_rows_parallel(
+                    output, tensor, input, None, None, partitions,
+                ),
+            };
+        }
+        let _ = pool;
+        matvec_tensor_rows_parallel(output, tensor, input, partitions)
+    }
+
     #[expect(
         clippy::too_many_arguments,
         reason = "decode GEMV coordinates cache, weights, scratch scope, reusable pool, and worker partitions"
@@ -1409,13 +1592,19 @@ impl MistralLayerCache {
                 reason: "invalid decode GEMV dimensions: rows and cols must be non-zero".to_owned(),
             });
         }
+        if cfg!(all(feature = "with-kernels", not(miri))) && self.prefer_direct_rvv {
+            self.bind_weights(weights)?;
+            let tv = weights.tensor(tensor_name)?;
+            let _ = resolve_2d_dims(&tv, rows, cols)?;
+            return Self::matvec_view_with_scratch(&tv, output, input, pool, partitions);
+        }
         match self.get_or_repack_dense(weights, tensor_name, rows, cols)? {
             CachedProjectionLookup::Repacked(proj) => {
                 proj.gemv_rows_with_pool(output, input, scope, pool, partitions)
             }
             CachedProjectionLookup::DirectFallback => {
                 let tv = weights.tensor(tensor_name)?;
-                matvec_tensor_rows_parallel(output, &tv, input, partitions)
+                Self::matvec_view_with_scratch(&tv, output, input, pool, partitions)
             }
         }
     }
@@ -1456,6 +1645,15 @@ impl MistralLayerCache {
         }
         let rows = output.len() / m;
         let cols = input.len() / m;
+        if !self.uses_repacked_for_batch(m) {
+            self.bind_weights(weights)?;
+            let tv = weights.tensor(tensor_name)?;
+            let _ = resolve_2d_dims(&tv, rows, cols)?;
+            if self.max_repacked_bytes == 0 {
+                self.stats.repack_budget_skips += 1;
+            }
+            return matmul_tensor(output, &tv, m, input, rows, cols);
+        }
         match self.get_or_repack_dense(weights, tensor_name, rows, cols)? {
             CachedProjectionLookup::Repacked(proj) => match scratch {
                 Some(act) => proj.gemm_with_scratch(output, act),
@@ -1761,7 +1959,9 @@ impl SharedModelPool {
         if self.slots.len() >= MAX_ACTIVE_GLOBAL_MODELS {
             self.slots.remove(0);
         }
-        let cache = Arc::new(Mutex::new(MistralLayerCache::new()));
+        let cache = Arc::new(Mutex::new(
+            MistralLayerCache::new().with_prefer_direct_rvv(true),
+        ));
         self.slots.push((anchor, Arc::clone(&cache)));
         cache
     }

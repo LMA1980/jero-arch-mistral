@@ -16,8 +16,8 @@ use crate::admission::validate_token_id_in_vocab;
 pub use crate::kernels_compat::RopeScalingConfig;
 use crate::kernels_compat::{
     dequantize_embedding_row, fill_rope_inv_freq_compat, gqa_attention_with_scratch_compat,
-    gqa_causal_attention_prefill_compat, matmul_tensor, matvec_tensor_rows_parallel,
-    resolve_2d_dims, rmsnorm_compat, rope_inv_freq_compat, swiglu_compat, tensor_bounds_err,
+    gqa_causal_attention_prefill_compat, matmul_tensor, resolve_2d_dims, rmsnorm_compat,
+    rope_inv_freq_compat, swiglu_compat, tensor_bounds_err,
 };
 use crate::repack_cache::{
     CachedDenseProjection, DecodeGemvScratch, LayerTensorKeys, MistralActScratch,
@@ -601,6 +601,7 @@ impl MistralRecipe {
                 geom,
                 ctx.logits_mut(),
                 weights,
+                None,
                 self.effective_worker_partitions(),
             )?;
         }
@@ -794,11 +795,12 @@ impl MistralRecipe {
             inv_freq: &inv_freq,
             weights,
         };
+        let layer_keys = cache.ensure_layer_keys(geom.num_layers, geom.moe.map_or(0, |(n, _)| n));
 
-        for layer in 0..geom.num_layers {
+        for (layer, keys) in layer_keys.iter().enumerate() {
             execute_layer_attention_prefill_cached(
                 &batch_ctx,
-                layer,
+                (layer, keys),
                 &mut kv_view,
                 &mut bufs,
                 &mut hidden,
@@ -807,7 +809,7 @@ impl MistralRecipe {
             )?;
 
             apply_layer_rmsnorm_batch_cached(
-                &format!("blk.{layer}.ffn_norm.weight"),
+                &keys.ffn_norm,
                 &hidden,
                 &mut bufs.ffn_norm,
                 m,
@@ -821,6 +823,7 @@ impl MistralRecipe {
                 execute_moe_ffn_prefill_cached(
                     &batch_ctx,
                     layer,
+                    keys,
                     n_exp,
                     top_k,
                     &bufs.ffn_norm,
@@ -831,7 +834,7 @@ impl MistralRecipe {
             } else {
                 execute_dense_ffn_prefill_cached(
                     &batch_ctx,
-                    layer,
+                    keys,
                     &bufs.ffn_norm,
                     &mut hidden,
                     cache,
@@ -966,12 +969,14 @@ impl MistralRecipe {
             weights,
             cache,
         )?;
+        gemv_pool.invalidate();
 
         project_lm_head_parallel(
             bufs.final_hidden,
             params.geom,
             logits,
             weights,
+            Some(&mut gemv_pool),
             params.partitions,
         )
     }
@@ -1429,6 +1434,14 @@ fn apply_layer_rmsnorm_batch_cached(
         });
     }
     let norm_weights = cache.get_or_decode_norm(weights, tensor_name, hidden_dim)?;
+    #[cfg(not(miri))]
+    if m >= 2 && hidden_dim > 0 {
+        use rayon::prelude::*;
+        return out
+            .par_chunks_exact_mut(hidden_dim)
+            .zip(input.par_chunks_exact(hidden_dim))
+            .try_for_each(|(out_row, in_row)| rmsnorm_compat(out_row, in_row, &norm_weights, eps));
+    }
     for t in 0..m {
         let range = t * hidden_dim..(t + 1) * hidden_dim;
         rmsnorm_compat(&mut out[range.clone()], &input[range], &norm_weights, eps)?;
@@ -1475,6 +1488,11 @@ fn required_decode_scratch_bytes(
     #[cfg(feature = "with-kernels")]
     let q8_view_bytes = {
         let _ = partitions;
+        let max_cols = geom.hidden_dim.max(geom.total_q).max(geom.ffn_dim);
+        let shared_q8_bytes = (max_cols / 32)
+            .saturating_mul(36)
+            .saturating_add((max_cols / 256).saturating_mul(292))
+            .saturating_add(2 * SCRATCH_ALIGNMENT);
         let per_layer_q8 =
             jero_kernels_rvv::QuantizedActQ8View::scratch_bytes_for_row(geom.hidden_dim)
                 .saturating_mul(5)
@@ -1484,7 +1502,9 @@ fn required_decode_scratch_bytes(
                 .saturating_add(jero_kernels_rvv::QuantizedActQ8View::scratch_bytes_for_row(
                     geom.ffn_dim,
                 ));
-        geom.num_layers.saturating_mul(per_layer_q8)
+        geom.num_layers
+            .saturating_mul(per_layer_q8)
+            .saturating_add(shared_q8_bytes)
     };
     #[cfg(not(feature = "with-kernels"))]
     let q8_view_bytes = {
@@ -1507,6 +1527,7 @@ fn execute_dense_ffn_cached(
     gemv_pool: &mut DecodeGemvScratch<'_>,
     partitions: usize,
 ) -> Result<(), K3Error> {
+    gemv_pool.invalidate();
     cache.matvec_dense_decode_pooled(
         weights,
         &keys.ffn_gate,
@@ -1526,6 +1547,7 @@ fn execute_dense_ffn_cached(
         partitions,
     )?;
     swiglu_compat(bufs.act, bufs.gate, bufs.up)?;
+    gemv_pool.invalidate();
     cache.matvec_dense_decode_pooled(
         weights,
         &keys.ffn_down,
@@ -1560,6 +1582,7 @@ fn execute_moe_ffn_cached(
     partitions: usize,
 ) -> Result<(), K3Error> {
     const MAX_STACK_TOP_K: usize = 32;
+    gemv_pool.invalidate();
     cache.matvec_dense_decode_pooled(
         weights,
         &keys.ffn_gate_inp,
@@ -1582,6 +1605,7 @@ fn execute_moe_ffn_cached(
     };
 
     for &(expert_idx, gate_weight) in selected {
+        // Ensure `bufs.ffn_norm` stays quantized across `gate` and `up` for every active expert.
         let g_w = cache.slice_expert_projection_by_keys(
             weights,
             keys,
@@ -1613,10 +1637,31 @@ fn execute_moe_ffn_cached(
             geom.ffn_dim,
         )?;
 
-        matvec_tensor_rows_parallel(bufs.gate, &g_w, bufs.ffn_norm, partitions)?;
-        matvec_tensor_rows_parallel(bufs.up, &u_w, bufs.ffn_norm, partitions)?;
+        MistralLayerCache::matvec_view_with_scratch(
+            &g_w,
+            bufs.gate,
+            bufs.ffn_norm,
+            Some(gemv_pool),
+            partitions,
+        )?;
+        MistralLayerCache::matvec_view_with_scratch(
+            &u_w,
+            bufs.up,
+            bufs.ffn_norm,
+            Some(gemv_pool),
+            partitions,
+        )?;
         swiglu_compat(bufs.act, bufs.gate, bufs.up)?;
-        matvec_tensor_rows_parallel(bufs.down, &d_w, bufs.act, partitions)?;
+        gemv_pool.invalidate();
+        MistralLayerCache::matvec_view_with_scratch(
+            &d_w,
+            bufs.down,
+            bufs.act,
+            Some(gemv_pool),
+            partitions,
+        )?;
+        // Restore `ffn_norm` validity before any remaining expert's `gate`/`up`.
+        gemv_pool.invalidate();
 
         for (h, &delta) in bufs.hidden.iter_mut().zip(bufs.down.iter()) {
             *h += gate_weight * delta;
@@ -1630,6 +1675,7 @@ fn project_lm_head_parallel(
     geom: MistralGeometry,
     logits: &mut [f32],
     weights: &dyn ModelWeights,
+    pool: Option<&mut DecodeGemvScratch<'_>>,
     partitions: usize,
 ) -> Result<(), K3Error> {
     let head = if weights.contains_tensor("output.weight") {
@@ -1663,7 +1709,13 @@ fn project_lm_head_parallel(
         });
     }
 
-    matvec_tensor_rows_parallel(&mut logits[..vocab], &head, final_hidden, partitions)?;
+    MistralLayerCache::matvec_view_with_scratch(
+        &head,
+        &mut logits[..vocab],
+        final_hidden,
+        pool,
+        partitions,
+    )?;
     if logits.len() > vocab {
         logits[vocab..].fill(0.0);
     }
@@ -1774,6 +1826,7 @@ fn execute_layer_attention_cached(
         cache,
     )?;
 
+    gemv_pool.invalidate();
     cache.matvec_dense_decode_pooled(
         ctx.weights,
         &keys.attn_q,
@@ -1826,6 +1879,7 @@ fn execute_layer_attention_cached(
         &mut bufs.scores[..valid_len],
     )?;
 
+    gemv_pool.invalidate();
     cache.matvec_dense_decode_pooled(
         ctx.weights,
         &keys.attn_output,
@@ -1901,7 +1955,7 @@ impl LayerPrefillBuffers {
 
 fn execute_layer_attention_prefill_cached(
     ctx: &PrefillBatchCtx<'_>,
-    layer: usize,
+    (layer, keys): (usize, &LayerTensorKeys),
     kv_view: &mut KvCacheView<'_>,
     bufs: &mut LayerPrefillBuffers,
     hidden: &mut [f32],
@@ -1909,7 +1963,7 @@ fn execute_layer_attention_prefill_cached(
     act_scratch: &mut MistralActScratch,
 ) -> Result<(), K3Error> {
     apply_layer_rmsnorm_batch_cached(
-        &format!("blk.{layer}.attn_norm.weight"),
+        &keys.attn_norm,
         hidden,
         &mut bufs.attn_norm,
         ctx.m,
@@ -1919,30 +1973,34 @@ fn execute_layer_attention_prefill_cached(
         cache,
     )?;
 
-    act_scratch.prepare_batch(&bufs.attn_norm, ctx.m, ctx.geom.hidden_dim)?;
+    let use_repack = cache.uses_repacked_for_batch(ctx.m);
+    if use_repack {
+        act_scratch.prepare_batch(&bufs.attn_norm, ctx.m, ctx.geom.hidden_dim)?;
+    }
+    let scratch_opt = use_repack.then_some(&*act_scratch);
     cache.matmul_dense_cached(
         ctx.weights,
-        &format!("blk.{layer}.attn_q.weight"),
+        &keys.attn_q,
         &mut bufs.q_batch,
         ctx.m,
         &bufs.attn_norm,
-        Some(act_scratch),
+        scratch_opt,
     )?;
     cache.matmul_dense_cached(
         ctx.weights,
-        &format!("blk.{layer}.attn_k.weight"),
+        &keys.attn_k,
         &mut bufs.k_batch,
         ctx.m,
         &bufs.attn_norm,
-        Some(act_scratch),
+        scratch_opt,
     )?;
     cache.matmul_dense_cached(
         ctx.weights,
-        &format!("blk.{layer}.attn_v.weight"),
+        &keys.attn_v,
         &mut bufs.v_batch,
         ctx.m,
         &bufs.attn_norm,
-        Some(act_scratch),
+        scratch_opt,
     )?;
 
     for t in 0..ctx.m {
@@ -1985,14 +2043,16 @@ fn execute_layer_attention_prefill_cached(
         &mut bufs.scores_scratch,
     )?;
 
-    act_scratch.prepare_batch(&bufs.attn_out, ctx.m, ctx.geom.total_q)?;
+    if use_repack {
+        act_scratch.prepare_batch(&bufs.attn_out, ctx.m, ctx.geom.total_q)?;
+    }
     cache.matmul_dense_cached(
         ctx.weights,
-        &format!("blk.{layer}.attn_output.weight"),
+        &keys.attn_output,
         &mut bufs.o_proj,
         ctx.m,
         &bufs.attn_out,
-        Some(act_scratch),
+        use_repack.then_some(&*act_scratch),
     )?;
     for (h, &delta) in hidden.iter_mut().zip(&bufs.o_proj) {
         *h += delta;
@@ -2002,7 +2062,7 @@ fn execute_layer_attention_prefill_cached(
 
 fn execute_dense_ffn_prefill_cached(
     ctx: &PrefillBatchCtx<'_>,
-    layer: usize,
+    keys: &LayerTensorKeys,
     ffn_norm: &[f32],
     hidden: &mut [f32],
     cache: &mut MistralLayerCache,
@@ -2014,33 +2074,39 @@ fn execute_dense_ffn_prefill_cached(
     let mut act = vec![0.0_f32; ffn_elems];
     let mut down = vec![0.0_f32; hidden.len()];
 
-    act_scratch.prepare_batch(ffn_norm, ctx.m, ctx.geom.hidden_dim)?;
+    let use_repack = cache.uses_repacked_for_batch(ctx.m);
+    if use_repack {
+        act_scratch.prepare_batch(ffn_norm, ctx.m, ctx.geom.hidden_dim)?;
+    }
+    let norm_scratch_opt = use_repack.then_some(&*act_scratch);
     cache.matmul_dense_cached(
         ctx.weights,
-        &format!("blk.{layer}.ffn_gate.weight"),
+        &keys.ffn_gate,
         &mut gate,
         ctx.m,
         ffn_norm,
-        Some(act_scratch),
+        norm_scratch_opt,
     )?;
     cache.matmul_dense_cached(
         ctx.weights,
-        &format!("blk.{layer}.ffn_up.weight"),
+        &keys.ffn_up,
         &mut up,
         ctx.m,
         ffn_norm,
-        Some(act_scratch),
+        norm_scratch_opt,
     )?;
     swiglu_compat(&mut act, &gate, &up)?;
 
-    act_scratch.prepare_batch(&act, ctx.m, ctx.geom.ffn_dim)?;
+    if use_repack {
+        act_scratch.prepare_batch(&act, ctx.m, ctx.geom.ffn_dim)?;
+    }
     cache.matmul_dense_cached(
         ctx.weights,
-        &format!("blk.{layer}.ffn_down.weight"),
+        &keys.ffn_down,
         &mut down,
         ctx.m,
         &act,
-        Some(act_scratch),
+        use_repack.then_some(&*act_scratch),
     )?;
     for (h, &d) in hidden.iter_mut().zip(&down) {
         *h += d;
@@ -2054,10 +2120,11 @@ struct ExpertBucket {
 }
 
 #[derive(Clone, Copy)]
-struct ActiveExpertSpec {
+struct ActiveExpertSpec<'a> {
     layer: usize,
     expert_idx: usize,
     n_exp: usize,
+    keys: &'a LayerTensorKeys,
 }
 
 struct MoeBatchIo<'a> {
@@ -2131,9 +2198,65 @@ fn run_transient_proj(
     }
 }
 
+fn project_expert_down_and_scatter(
+    ctx: &PrefillBatchCtx<'_>,
+    exp: ActiveExpertSpec<'_>,
+    bucket: &ExpertBucket,
+    io: &mut MoeBatchIo<'_>,
+    ws: &mut MoeExpertWorkspace,
+    cache: &mut MistralLayerCache,
+    act_scratch: &mut MistralActScratch,
+) -> Result<(), K3Error> {
+    let m_e = bucket.token_indices.len();
+    let hidden_dim = ctx.geom.hidden_dim;
+    let ffn_dim = ctx.geom.ffn_dim;
+    let act_slice = &ws.act[..m_e * ffn_dim];
+    let down_slice = &mut ws.down[..m_e * hidden_dim];
+    let d_w = cache.slice_expert_projection_by_keys(
+        ctx.weights,
+        exp.keys,
+        exp.layer,
+        "down",
+        exp.expert_idx,
+        exp.n_exp,
+        hidden_dim,
+        ffn_dim,
+    )?;
+    let d_proj = cache
+        .uses_repacked_for_batch(m_e)
+        .then(|| cache.repack_transient_projection(&d_w, hidden_dim, ffn_dim))
+        .transpose()?
+        .flatten();
+    if d_proj.is_some() {
+        act_scratch.prepare_batch(act_slice, m_e, ffn_dim)?;
+    }
+    run_transient_proj(
+        &d_w,
+        d_proj.as_ref(),
+        m_e,
+        (hidden_dim, ffn_dim),
+        act_slice,
+        down_slice,
+        act_scratch,
+    )?;
+    for (row_idx, (&tok_idx, &gate_weight)) in bucket
+        .token_indices
+        .iter()
+        .zip(&bucket.gate_weights)
+        .enumerate()
+    {
+        let h_row = &mut io.hidden[tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim];
+        let d_row = &down_slice[row_idx * hidden_dim..(row_idx + 1) * hidden_dim];
+        for (h, &delta) in h_row.iter_mut().zip(d_row) {
+            *h += gate_weight * delta;
+        }
+    }
+    Ok(())
+}
+
 fn execute_active_expert_batch(
     ctx: &PrefillBatchCtx<'_>,
-    exp: ActiveExpertSpec,
+    exp: ActiveExpertSpec<'_>,
     bucket: &ExpertBucket,
     io: &mut MoeBatchIo<'_>,
     ws: &mut MoeExpertWorkspace,
@@ -2145,7 +2268,6 @@ fn execute_active_expert_batch(
     let ffn_dim = ctx.geom.ffn_dim;
     let hidden_len = m_e * hidden_dim;
     let ffn_len = m_e * ffn_dim;
-
     for (row_idx, &tok_idx) in bucket.token_indices.iter().enumerate() {
         let src = &io.ffn_norm[tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim];
         ws.expert_in[row_idx * hidden_dim..(row_idx + 1) * hidden_dim].copy_from_slice(src);
@@ -2155,10 +2277,9 @@ fn execute_active_expert_batch(
     let gate_slice = &mut ws.gate[..ffn_len];
     let up_slice = &mut ws.up[..ffn_len];
     let act_slice = &mut ws.act[..ffn_len];
-    let down_slice = &mut ws.down[..hidden_len];
-
-    let g_w = cache.slice_expert_projection(
+    let g_w = cache.slice_expert_projection_by_keys(
         ctx.weights,
+        exp.keys,
         exp.layer,
         "gate",
         exp.expert_idx,
@@ -2166,8 +2287,9 @@ fn execute_active_expert_batch(
         ffn_dim,
         hidden_dim,
     )?;
-    let u_w = cache.slice_expert_projection(
+    let u_w = cache.slice_expert_projection_by_keys(
         ctx.weights,
+        exp.keys,
         exp.layer,
         "up",
         exp.expert_idx,
@@ -2175,8 +2297,15 @@ fn execute_active_expert_batch(
         ffn_dim,
         hidden_dim,
     )?;
-    let g_proj = cache.repack_transient_projection(&g_w, ffn_dim, hidden_dim)?;
-    let u_proj = cache.repack_transient_projection(&u_w, ffn_dim, hidden_dim)?;
+    let use_repack = cache.uses_repacked_for_batch(m_e);
+    let g_proj = use_repack
+        .then(|| cache.repack_transient_projection(&g_w, ffn_dim, hidden_dim))
+        .transpose()?
+        .flatten();
+    let u_proj = use_repack
+        .then(|| cache.repack_transient_projection(&u_w, ffn_dim, hidden_dim))
+        .transpose()?
+        .flatten();
     if g_proj.is_some() || u_proj.is_some() {
         act_scratch.prepare_batch(in_slice, m_e, hidden_dim)?;
     }
@@ -2201,43 +2330,7 @@ fn execute_active_expert_batch(
     drop((g_proj, u_proj));
 
     swiglu_compat(act_slice, gate_slice, up_slice)?;
-
-    let d_w = cache.slice_expert_projection(
-        ctx.weights,
-        exp.layer,
-        "down",
-        exp.expert_idx,
-        exp.n_exp,
-        hidden_dim,
-        ffn_dim,
-    )?;
-    let d_proj = cache.repack_transient_projection(&d_w, hidden_dim, ffn_dim)?;
-    if d_proj.is_some() {
-        act_scratch.prepare_batch(act_slice, m_e, ffn_dim)?;
-    }
-    run_transient_proj(
-        &d_w,
-        d_proj.as_ref(),
-        m_e,
-        (hidden_dim, ffn_dim),
-        act_slice,
-        down_slice,
-        act_scratch,
-    )?;
-
-    for (row_idx, (&tok_idx, &gate_weight)) in bucket
-        .token_indices
-        .iter()
-        .zip(&bucket.gate_weights)
-        .enumerate()
-    {
-        let h_row = &mut io.hidden[tok_idx * hidden_dim..(tok_idx + 1) * hidden_dim];
-        let d_row = &down_slice[row_idx * hidden_dim..(row_idx + 1) * hidden_dim];
-        for (h, &delta) in h_row.iter_mut().zip(d_row) {
-            *h += gate_weight * delta;
-        }
-    }
-    Ok(())
+    project_expert_down_and_scatter(ctx, exp, bucket, io, ws, cache, act_scratch)
 }
 
 #[expect(
@@ -2247,6 +2340,7 @@ fn execute_active_expert_batch(
 fn execute_moe_ffn_prefill_cached(
     ctx: &PrefillBatchCtx<'_>,
     layer: usize,
+    keys: &LayerTensorKeys,
     n_exp: usize,
     top_k: usize,
     ffn_norm: &[f32],
@@ -2255,14 +2349,17 @@ fn execute_moe_ffn_prefill_cached(
     act_scratch: &mut MistralActScratch,
 ) -> Result<(), K3Error> {
     let mut router_logits = vec![0.0_f32; ctx.m * n_exp];
-    act_scratch.prepare_batch(ffn_norm, ctx.m, ctx.geom.hidden_dim)?;
+    let use_repack = cache.uses_repacked_for_batch(ctx.m);
+    if use_repack {
+        act_scratch.prepare_batch(ffn_norm, ctx.m, ctx.geom.hidden_dim)?;
+    }
     cache.matmul_dense_cached(
         ctx.weights,
-        &format!("blk.{layer}.ffn_gate_inp.weight"),
+        &keys.ffn_gate_inp,
         &mut router_logits,
         ctx.m,
         ffn_norm,
-        Some(act_scratch),
+        use_repack.then_some(&*act_scratch),
     )?;
 
     let buckets = bucket_moe_tokens(&router_logits, ctx.m, n_exp, top_k)?;
@@ -2288,6 +2385,7 @@ fn execute_moe_ffn_prefill_cached(
                 layer,
                 expert_idx,
                 n_exp,
+                keys,
             },
             bucket,
             &mut io,

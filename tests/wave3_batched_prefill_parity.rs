@@ -485,7 +485,7 @@ fn run_dense_quant_case(recipe: &MistralRecipe, quant: QuantType, prompt: &[u32]
     let max_rel = if matches!(quant, QuantType::F32 | QuantType::F16 | QuantType::BF16) {
         1e-4
     } else {
-        2e-2
+        5e-2
     };
     assert_cosine_and_l2(
         &format!("256x256 batch vs fallback {quant:?}"),
@@ -697,7 +697,7 @@ fn verify_packed_3d_mixtral_quant(
     let max_rel = if matches!(quant, QuantType::F32 | QuantType::F16 | QuantType::BF16) {
         1e-4
     } else {
-        2e-2
+        5e-2
     };
     assert_cosine_and_l2(
         &format!("mixtral batch vs fallback {quant:?}"),

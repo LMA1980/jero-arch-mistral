@@ -625,11 +625,12 @@ pub fn validate_gguf_tokenizer_and_lm_head(
     logits_len: Option<usize>,
 ) -> Result<MistralVocabContract, K3Error> {
     let arch = gguf.architecture();
-    if !matches!(arch, "mistral" | "mistral3" | "mixtral") {
+    let is_llama_moe = arch == "llama" && gguf.metadata().expert_count().is_some_and(|c| c > 0);
+    if !matches!(arch, "mistral" | "mistral3" | "mixtral") && !is_llama_moe {
         return Err(K3Error::CapabilityMismatch {
             architecture: arch.to_owned(),
             reason: format!(
-                "Mistral vocab contract supports 'mistral', 'mistral3', and 'mixtral', got '{arch}'"
+                "Mistral vocab contract supports 'mistral', 'mistral3', 'mixtral', and llama-tagged MoE, got '{arch}'"
             ),
         });
     }

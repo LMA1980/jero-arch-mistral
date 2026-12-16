@@ -1124,14 +1124,10 @@ fn test_stage2_batched_prefill_and_decode_golden_cosine_parity() {
             .decode_step(&mut ctx_p, &weights)
             .expect("direct decode");
         let decode_cos = cosine_of(ctx_p.logits(), &ref_decode);
-        // On A100 IME (`has_ime()`), M=4 prefill routes via `RepackedWeight` + `QuantizedActQ8`,
-        // compounding `QuantizedActQ8` prefill KV rounding with `Q8K` decode (`>= 0.9998` vs `f32`).
+        // Across all non-Miri `with-kernels` builds, M=4 prefill uses `PreQuantizedInput` (`Q8K`/`Q8_0`)
+        // integer GEMM/GEMV, compounding activation quantization with decode (`>= 0.9998` vs `f32`).
         #[cfg(all(feature = "with-kernels", not(miri)))]
-        let direct_e2e_min = if jero_kernels_rvv::ime::should_use_ime_for_batch(4) {
-            0.9998
-        } else {
-            0.9999
-        };
+        let direct_e2e_min = 0.9998;
         #[cfg(any(not(feature = "with-kernels"), miri))]
         let direct_e2e_min = 0.9999;
         assert!(

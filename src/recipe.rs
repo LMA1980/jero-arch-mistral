@@ -14,10 +14,14 @@ use jero_core::{
 
 use crate::admission::validate_token_id_in_vocab;
 pub use crate::kernels_compat::RopeScalingConfig;
+#[cfg(not(feature = "with-kernels"))]
+use crate::kernels_compat::matmul_tensor;
+#[cfg(feature = "with-kernels")]
+use crate::kernels_compat::matmul_tensor_with_prequant;
 use crate::kernels_compat::{
     dequantize_embedding_row, fill_rope_inv_freq_compat, gqa_attention_with_scratch_compat,
-    gqa_causal_attention_prefill_compat, matmul_tensor, resolve_2d_dims, rmsnorm_compat,
-    rope_inv_freq_compat, swiglu_compat, tensor_bounds_err,
+    gqa_causal_attention_prefill_compat, resolve_2d_dims, rmsnorm_compat, rope_inv_freq_compat,
+    swiglu_compat, tensor_bounds_err,
 };
 use crate::repack_cache::{
     CachedDenseProjection, DecodeGemvScratch, LayerTensorKeys, MistralActScratch,
@@ -226,8 +230,12 @@ pub struct MistralRecipe {
     pub rope_theta: f32,
     /// Optional rotary position embedding scaling configuration.
     pub rope_scaling: Option<RopeScalingConfig>,
+    /// Attention logit temperature multiplier (`1.0 + beta_scale * ln(factor)` for `YaRN` `mistral3`, `1.0` default).
+    pub attn_temp_scale: f32,
     /// Sliding window attention size ($W$, e.g. `Some(4096)` for Mistral-7B-v0.1, `None` when disabled).
     pub sliding_window: Option<usize>,
+    /// Optional per-layer sliding window sizes overriding uniform [`Self::sliding_window`] (e.g. `mistral3`).
+    pub layer_sliding_windows: Option<Vec<Option<usize>>>,
     /// Total number of routed experts (e.g. 8 for Mixtral-8x7B, `None` for dense Mistral).
     pub num_experts: Option<usize>,
     /// Number of active experts routed per token (e.g. 2 for Mixtral).
@@ -258,7 +266,9 @@ impl MistralRecipe {
             rms_eps: 1e-5,
             rope_theta: 10_000.0,
             rope_scaling: None,
+            attn_temp_scale: 1.0,
             sliding_window: Some(4096),
+            layer_sliding_windows: None,
             num_experts: None,
             num_experts_per_tok: None,
             worker_partitions: 0,
@@ -280,7 +290,9 @@ impl MistralRecipe {
             rms_eps: 1e-5,
             rope_theta: 1_000_000.0,
             rope_scaling: None,
+            attn_temp_scale: 1.0,
             sliding_window: None,
+            layer_sliding_windows: None,
             num_experts: None,
             num_experts_per_tok: None,
             worker_partitions: 0,
@@ -302,7 +314,9 @@ impl MistralRecipe {
             rms_eps: 1e-5,
             rope_theta: 1_000_000.0,
             rope_scaling: None,
+            attn_temp_scale: 1.0,
             sliding_window: Some(4096),
+            layer_sliding_windows: None,
             num_experts: Some(8),
             num_experts_per_tok: Some(2),
             worker_partitions: 0,
@@ -314,6 +328,29 @@ impl MistralRecipe {
     pub const fn with_sliding_window(mut self, window: Option<usize>) -> Self {
         self.sliding_window = window;
         self
+    }
+
+    /// Configures per-layer sliding window overrides (`None` falls back to [`Self::sliding_window`]).
+    #[must_use]
+    pub fn with_layer_sliding_windows(mut self, windows: Option<Vec<Option<usize>>>) -> Self {
+        self.layer_sliding_windows = windows;
+        self
+    }
+
+    /// Configures the attention logit temperature scale multiplier (`1.0` default).
+    #[must_use]
+    pub const fn with_attn_temp_scale(mut self, scale: f32) -> Self {
+        self.attn_temp_scale = scale;
+        self
+    }
+
+    /// Returns the effective sliding window size for transformer layer `layer`.
+    #[must_use]
+    pub fn layer_sliding_window(&self, layer: usize) -> Option<usize> {
+        self.layer_sliding_windows
+            .as_ref()
+            .and_then(|v| v.get(layer).copied())
+            .unwrap_or(self.sliding_window)
     }
 
     /// Configures the Sparse `MoE` expert routing parameters.
@@ -372,10 +409,16 @@ impl MistralRecipe {
     /// Hydrates a [`MistralRecipe`] from parsed GGUF [`ModelMetadata`] and tensor descriptors.
     #[must_use]
     pub fn from_metadata(meta: &ModelMetadata) -> Self {
-        let mut recipe = match meta.architecture() {
-            "mistral3" => Self::new_mistral3(),
-            "mixtral" => Self::new_mixtral(),
-            _ => Self::new(),
+        let is_llama_moe =
+            meta.architecture() == "llama" && meta.expert_count().is_some_and(|c| c > 0);
+        let mut recipe = if is_llama_moe {
+            Self::new_mixtral()
+        } else {
+            match meta.architecture() {
+                "mistral3" => Self::new_mistral3(),
+                "mixtral" => Self::new_mixtral(),
+                _ => Self::new(),
+            }
         };
 
         recipe.hidden_dim = infer_hidden_dim(meta, recipe.hidden_dim);
@@ -419,19 +462,24 @@ impl MistralRecipe {
     }
 
     /// Hydrates a [`MistralRecipe`] from a parsed [`GgufFile`], reading `RoPE` scaling metadata
-    /// (`linear`, `yarn`, `llama3`) alongside GGUF hyperparameters and tensor descriptors.
+    /// (`linear`, `yarn`, `llama3`), `YaRN` temperature scaling, and per-layer sliding window patterns
+    /// alongside GGUF hyperparameters and tensor descriptors.
+    ///
+    /// Accepts `"mistral"`, `"mistral3"`, `"mixtral"`, and `"llama"`-tagged `MoE` (`expert_count > 0`)
+    /// Mixtral checkpoints.
     ///
     /// # Errors
     ///
-    /// Returns [`K3Error::CapabilityMismatch`] if `gguf.architecture()` is not `"mistral"`,
-    /// `"mistral3"`, or `"mixtral"`, or if `rope.scaling.*` metadata is malformed.
+    /// Returns [`K3Error::CapabilityMismatch`] if `gguf.architecture()` is not an admitted Mistral
+    /// or `MoE` Mixtral architecture, or if `rope.scaling.*` metadata is malformed.
     pub fn from_gguf(gguf: &GgufFile<'_>) -> Result<Self, K3Error> {
         let arch = gguf.architecture();
-        if !matches!(arch, "mistral" | "mistral3" | "mixtral") {
+        let is_llama_moe = arch == "llama" && gguf.metadata().expert_count().is_some_and(|c| c > 0);
+        if !matches!(arch, "mistral" | "mistral3" | "mixtral") && !is_llama_moe {
             return Err(K3Error::CapabilityMismatch {
                 architecture: arch.to_owned(),
                 reason: format!(
-                    "MistralRecipe supports 'mistral', 'mistral3', and 'mixtral', got '{arch}'"
+                    "MistralRecipe supports 'mistral', 'mistral3', 'mixtral', and llama-tagged MoE, got '{arch}'"
                 ),
             });
         }
@@ -440,7 +488,15 @@ impl MistralRecipe {
         if let Some(vocab) = gguf_fallback_vocab(gguf, &recipe) {
             recipe.vocab_size = vocab;
         }
-        recipe.rope_scaling = parse_gguf_rope_scaling(gguf, arch)?;
+        let (rope_scaling, yarn_temp_scale) = parse_gguf_rope_scaling(gguf, arch)?;
+        recipe.rope_scaling = rope_scaling;
+        if let Some(temp_scale) = yarn_temp_scale
+            .or_else(|| read_positive_f32(gguf, &format!("{arch}.attention.temperature_scale")))
+        {
+            recipe.attn_temp_scale = temp_scale;
+        }
+        recipe.layer_sliding_windows =
+            parse_layer_sliding_windows(gguf, arch, recipe.num_layers, recipe.sliding_window);
 
         if recipe.vocab_size > 0 {
             for (label, key) in [
@@ -725,6 +781,12 @@ impl MistralRecipe {
                 reason: "sliding_window must be None or >= 1".to_owned(),
             });
         }
+        if !self.attn_temp_scale.is_finite() || self.attn_temp_scale <= 0.0 {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: self.architecture_id().to_owned(),
+                reason: format!("invalid attn_temp_scale {}", self.attn_temp_scale),
+            });
+        }
         let moe = match self.num_experts {
             None => None,
             Some(0) => {
@@ -781,11 +843,18 @@ impl MistralRecipe {
             self.rope_scaling.as_ref(),
             req.seq_len,
         )?;
-        let mut kv_view = build_real_kv_view(geom, req.seq_len, kv_cache, kv_geom_override)?;
-        let mut bufs = LayerPrefillBuffers::new(geom, m, req.seq_len)?;
+        let mut kv_view = build_real_kv_view(
+            geom,
+            req.seq_len,
+            kv_cache,
+            kv_geom_override,
+            self.layer_sliding_windows.is_some(),
+        )?;
+        let mut bufs =
+            LayerPrefillBuffers::new(geom, m, req.seq_len, self.layer_sliding_windows.is_some())?;
 
         #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
-        let attn_scale = 1.0_f32 / (geom.head_dim as f32).sqrt();
+        let attn_scale = (1.0_f32 / (geom.head_dim as f32).sqrt()) * self.attn_temp_scale;
         let batch_ctx = PrefillBatchCtx {
             geom,
             m,
@@ -794,6 +863,7 @@ impl MistralRecipe {
             attn_scale,
             inv_freq: &inv_freq,
             weights,
+            layer_windows: self.layer_sliding_windows.as_deref(),
         };
         let layer_keys = cache.ensure_layer_keys(geom.num_layers, geom.moe.map_or(0, |(n, _)| n));
 
@@ -900,10 +970,11 @@ impl MistralRecipe {
             params.seq_len,
             kv_cache,
             params.kv_geom_override,
+            self.layer_sliding_windows.is_some(),
         )?;
 
         #[expect(clippy::cast_precision_loss, reason = "head_dim fits cleanly in f32")]
-        let attn_scale = 1.0_f32 / (params.geom.head_dim as f32).sqrt();
+        let attn_scale = (1.0_f32 / (params.geom.head_dim as f32).sqrt()) * self.attn_temp_scale;
         let step_ctx = CachedLayerStepCtx {
             geom: params.geom,
             pos: params.pos,
@@ -911,6 +982,7 @@ impl MistralRecipe {
             inv_freq,
             weights,
             partitions: params.partitions,
+            layer_windows: self.layer_sliding_windows.as_deref(),
         };
 
         for (layer, keys) in layer_keys.iter().enumerate() {
@@ -1034,10 +1106,24 @@ impl ArchRecipe for MistralRecipe {
                 | QuantType::F16
                 | QuantType::BF16
                 | QuantType::Q4_0
+                | QuantType::Q4_1
+                | QuantType::Q5_0
+                | QuantType::Q5_1
+                | QuantType::Q8_0
+                | QuantType::Q2_K
+                | QuantType::Q3_K
                 | QuantType::Q4_K_M
                 | QuantType::Q5_K
                 | QuantType::Q6_K
-                | QuantType::Q8_0
+                | QuantType::IQ4_NL
+                | QuantType::IQ2_XXS
+                | QuantType::IQ2_XS
+                | QuantType::IQ2_S
+                | QuantType::IQ1_S
+                | QuantType::IQ1_M
+                | QuantType::IQ3_XXS
+                | QuantType::IQ3_S
+                | QuantType::IQ4_XS
         )
     }
 
@@ -1236,10 +1322,10 @@ fn gguf_fallback_vocab(gguf: &GgufFile<'_>, recipe: &MistralRecipe) -> Option<us
 fn parse_gguf_rope_scaling(
     gguf: &GgufFile<'_>,
     arch: &str,
-) -> Result<Option<RopeScalingConfig>, K3Error> {
+) -> Result<(Option<RopeScalingConfig>, Option<f32>), K3Error> {
     let type_key = format!("{arch}.rope.scaling.type");
     let Some(scale_type) = gguf.metadata_value(&type_key).and_then(GgufValue::as_str) else {
-        return Ok(None);
+        return Ok((None, None));
     };
 
     let factor_key = format!("{arch}.rope.scaling.factor");
@@ -1253,7 +1339,7 @@ fn parse_gguf_rope_scaling(
         })?;
 
     match scale_type {
-        "linear" => Ok(Some(RopeScalingConfig::Linear { factor })),
+        "linear" => Ok((Some(RopeScalingConfig::Linear { factor }), None)),
         "llama3" => {
             let low = read_positive_f32(gguf, &format!("{arch}.rope.scaling.low_freq_factor"))
                 .unwrap_or(1.0);
@@ -1264,37 +1350,157 @@ fn parse_gguf_rope_scaling(
                 .and_then(GgufValue::as_usize)
                 .filter(|&c| c > 0)
                 .unwrap_or(8192);
-            Ok(Some(RopeScalingConfig::Llama3Smooth {
-                factor,
-                low_freq_factor: low,
-                high_freq_factor: high,
-                original_max_position_embeddings: orig_ctx,
-            }))
+            Ok((
+                Some(RopeScalingConfig::Llama3Smooth {
+                    factor,
+                    low_freq_factor: low,
+                    high_freq_factor: high,
+                    original_max_position_embeddings: orig_ctx,
+                }),
+                None,
+            ))
         }
         "yarn" => {
             let orig_ctx = gguf
                 .metadata_value(&format!("{arch}.rope.scaling.original_context_length"))
                 .and_then(GgufValue::as_usize)
                 .filter(|&c| c > 0);
-            if let Some(ctx) = orig_ctx {
+            let beta_scale =
+                read_positive_f32(gguf, &format!("{arch}.rope.scaling.llama4_scaling_beta"))
+                    .or_else(|| read_positive_f32(gguf, &format!("{arch}.rope.scaling.yarn_beta")))
+                    .or_else(|| {
+                        read_positive_f32(gguf, &format!("{arch}.rope.scaling.yarn_log_multiplier"))
+                    })
+                    .unwrap_or(0.1);
+            let temp_scale = (factor > 1.0).then(|| 1.0_f32 + beta_scale * factor.ln());
+            let cfg = if let Some(ctx) = orig_ctx {
                 let beta_slow = read_positive_f32(gguf, &format!("{arch}.rope.scaling.beta_slow"))
+                    .or_else(|| {
+                        read_positive_f32(gguf, &format!("{arch}.rope.scaling.yarn_beta_slow"))
+                    })
                     .unwrap_or(1.0);
                 let beta_fast = read_positive_f32(gguf, &format!("{arch}.rope.scaling.beta_fast"))
+                    .or_else(|| {
+                        read_positive_f32(gguf, &format!("{arch}.rope.scaling.yarn_beta_fast"))
+                    })
                     .unwrap_or(32.0);
-                Ok(Some(RopeScalingConfig::Llama3Smooth {
+                RopeScalingConfig::Llama3Smooth {
                     factor,
                     low_freq_factor: beta_slow,
                     high_freq_factor: beta_fast,
                     original_max_position_embeddings: ctx,
-                }))
+                }
             } else {
-                Ok(Some(RopeScalingConfig::Linear { factor }))
-            }
+                RopeScalingConfig::Linear { factor }
+            };
+            Ok((Some(cfg), temp_scale))
         }
         other => Err(K3Error::CapabilityMismatch {
             architecture: arch.to_owned(),
             reason: format!("unsupported rope.scaling.type '{other}'"),
         }),
+    }
+}
+
+fn parse_layer_sliding_windows(
+    gguf: &GgufFile<'_>,
+    arch: &str,
+    num_layers: usize,
+    base_window: Option<usize>,
+) -> Option<Vec<Option<usize>>> {
+    if num_layers == 0 {
+        return None;
+    }
+    if let Some(GgufValue::Array(arr)) =
+        gguf.metadata_value(&format!("{arch}.attention.sliding_window"))
+        && let Some(vals) = array_to_sliding_windows(arr, num_layers, base_window)
+    {
+        return Some(vals);
+    }
+    match gguf.metadata_value(&format!("{arch}.attention.sliding_window_pattern"))? {
+        GgufValue::Array(arr) => array_to_sliding_windows(arr, num_layers, base_window),
+        scalar => {
+            let pat = scalar.as_usize()?;
+            if pat == 0 {
+                return Some(vec![None; num_layers]);
+            }
+            if pat == 1 {
+                return Some(vec![base_window; num_layers]);
+            }
+            Some(
+                (0..num_layers)
+                    .map(|layer| {
+                        if (layer + 1) % pat == 0 {
+                            None
+                        } else {
+                            base_window
+                        }
+                    })
+                    .collect(),
+            )
+        }
+    }
+}
+
+fn array_to_sliding_windows(
+    arr: &GgufArray<'_>,
+    num_layers: usize,
+    base_window: Option<usize>,
+) -> Option<Vec<Option<usize>>> {
+    let mut out = Vec::with_capacity(num_layers);
+    match arr {
+        GgufArray::Bool(vals) if !vals.is_empty() => {
+            for layer in 0..num_layers {
+                let flag = vals[layer % vals.len()];
+                out.push(if flag { base_window } else { None });
+            }
+            Some(out)
+        }
+        GgufArray::Uint32(vals) if !vals.is_empty() => {
+            for layer in 0..num_layers {
+                let v = usize::try_from(vals[layer % vals.len()]).ok()?;
+                out.push(match v {
+                    0 => None,
+                    1 => base_window,
+                    w => Some(w),
+                });
+            }
+            Some(out)
+        }
+        GgufArray::Int32(vals) if !vals.is_empty() => {
+            for layer in 0..num_layers {
+                let v = usize::try_from(vals[layer % vals.len()].max(0)).ok()?;
+                out.push(match v {
+                    0 => None,
+                    1 => base_window,
+                    w => Some(w),
+                });
+            }
+            Some(out)
+        }
+        GgufArray::Uint64(vals) if !vals.is_empty() => {
+            for layer in 0..num_layers {
+                let v = usize::try_from(vals[layer % vals.len()]).ok()?;
+                out.push(match v {
+                    0 => None,
+                    1 => base_window,
+                    w => Some(w),
+                });
+            }
+            Some(out)
+        }
+        GgufArray::Int64(vals) if !vals.is_empty() => {
+            for layer in 0..num_layers {
+                let v = usize::try_from(vals[layer % vals.len()].max(0)).ok()?;
+                out.push(match v {
+                    0 => None,
+                    1 => base_window,
+                    w => Some(w),
+                });
+            }
+            Some(out)
+        }
+        _ => None,
     }
 }
 
@@ -1353,6 +1559,7 @@ fn build_real_kv_view(
     seq_len: usize,
     kv_cache: &mut [f32],
     kv_geom_override: Option<KvGeometry>,
+    has_per_layer_windows: bool,
 ) -> Result<KvCacheView<'_>, K3Error> {
     let per_tok_all_layers = 2_usize
         .checked_mul(geom.num_layers)
@@ -1362,11 +1569,18 @@ fn build_real_kv_view(
             max_context_tokens: 0,
         })?;
 
+    let kv_window = if has_per_layer_windows {
+        None
+    } else {
+        geom.sliding_window
+    };
     let kv_geom = if let Some(ctx_geom) = kv_geom_override {
         if ctx_geom.num_layers != geom.num_layers
             || ctx_geom.n_heads_kv != geom.n_heads_kv
             || ctx_geom.head_dim != geom.head_dim
-            || (ctx_geom.sliding_window.is_some() && ctx_geom.sliding_window != geom.sliding_window)
+            || (!has_per_layer_windows
+                && ctx_geom.sliding_window.is_some()
+                && ctx_geom.sliding_window != geom.sliding_window)
         {
             return Err(K3Error::CapabilityMismatch {
                 architecture: "mistral".to_owned(),
@@ -1381,7 +1595,7 @@ fn build_real_kv_view(
             geom.n_heads_kv,
             geom.head_dim,
             ctx_geom.seq_capacity,
-            ctx_geom.sliding_window.or(geom.sliding_window),
+            ctx_geom.sliding_window.or(kv_window),
         )?
     } else {
         let seq_cap = kv_cache.len() / per_tok_all_layers.max(1);
@@ -1396,7 +1610,7 @@ fn build_real_kv_view(
             geom.n_heads_kv,
             geom.head_dim,
             seq_cap,
-            geom.sliding_window,
+            kv_window,
         )?
     };
 
@@ -1801,6 +2015,18 @@ struct CachedLayerStepCtx<'a> {
     inv_freq: &'a [f32],
     weights: &'a dyn ModelWeights,
     partitions: usize,
+    layer_windows: Option<&'a [Option<usize>]>,
+}
+
+#[inline]
+fn resolve_layer_sliding_window(
+    layer_windows: Option<&[Option<usize>]>,
+    default_window: Option<usize>,
+    layer: usize,
+) -> Option<usize> {
+    layer_windows
+        .and_then(|v| v.get(layer).copied())
+        .unwrap_or(default_window)
 }
 
 #[expect(
@@ -1864,8 +2090,18 @@ fn execute_layer_attention_cached(
         v_slot.copy_from_slice(bufs.v_vec);
     }
     let valid_range = kv_view.valid_token_range(ctx.pos + 1)?;
-    let valid_len = valid_range.len();
-    let (k_valid, v_valid) = kv_view.valid_kv_range(layer, ctx.pos + 1)?;
+    let full_valid_len = valid_range.len();
+    let (k_full, v_full) = kv_view.valid_kv_range(layer, ctx.pos + 1)?;
+    let layer_sw = resolve_layer_sliding_window(ctx.layer_windows, ctx.geom.sliding_window, layer);
+    let (valid_len, k_valid, v_valid) = if let Some(w) = layer_sw
+        && full_valid_len > w
+    {
+        let start = full_valid_len - w;
+        let off = start * ctx.geom.total_kv;
+        (w, &k_full[off..], &v_full[off..])
+    } else {
+        (full_valid_len, k_full, v_full)
+    };
     gqa_attention_with_scratch_compat(
         bufs.attn_out,
         bufs.q_vec,
@@ -1912,6 +2148,7 @@ struct PrefillBatchCtx<'a> {
     attn_scale: f32,
     inv_freq: &'a [f32],
     weights: &'a dyn ModelWeights,
+    layer_windows: Option<&'a [Option<usize>]>,
 }
 
 struct LayerPrefillBuffers {
@@ -1926,7 +2163,12 @@ struct LayerPrefillBuffers {
 }
 
 impl LayerPrefillBuffers {
-    fn new(geom: MistralGeometry, m: usize, seq_len: usize) -> Result<Self, K3Error> {
+    fn new(
+        geom: MistralGeometry,
+        m: usize,
+        seq_len: usize,
+        has_per_layer_windows: bool,
+    ) -> Result<Self, K3Error> {
         let checked_mul = |dim: usize| {
             m.checked_mul(dim).ok_or(K3Error::ContextLengthExceeded {
                 requested_tokens: seq_len,
@@ -1936,10 +2178,13 @@ impl LayerPrefillBuffers {
         let hidden_elems = checked_mul(geom.hidden_dim)?;
         let q_elems = checked_mul(geom.total_q)?;
         let kv_elems = checked_mul(geom.total_kv)?;
-        let max_scores = geom
-            .sliding_window
-            .map_or(seq_len, |w| w.min(seq_len))
-            .max(1);
+        let max_scores = if has_per_layer_windows {
+            seq_len.max(1)
+        } else {
+            geom.sliding_window
+                .map_or(seq_len, |w| w.min(seq_len))
+                .max(1)
+        };
         Ok(Self {
             attn_norm: vec![0.0_f32; hidden_elems],
             q_batch: vec![0.0_f32; q_elems],
@@ -1976,9 +2221,12 @@ fn execute_layer_attention_prefill_cached(
     let use_repack = cache.uses_repacked_for_batch(ctx.m);
     if use_repack {
         act_scratch.prepare_batch(&bufs.attn_norm, ctx.m, ctx.geom.hidden_dim)?;
+    } else {
+        #[cfg(feature = "with-kernels")]
+        act_scratch.begin_prequant_batch(ctx.m, ctx.geom.hidden_dim);
     }
-    let scratch_opt = use_repack.then_some(&*act_scratch);
-    cache.matmul_dense_cached(
+    let scratch_opt = Some(&mut *act_scratch);
+    cache.matmul_dense_cached_with_prequant(
         ctx.weights,
         &keys.attn_q,
         &mut bufs.q_batch,
@@ -1986,21 +2234,21 @@ fn execute_layer_attention_prefill_cached(
         &bufs.attn_norm,
         scratch_opt,
     )?;
-    cache.matmul_dense_cached(
+    cache.matmul_dense_cached_with_prequant(
         ctx.weights,
         &keys.attn_k,
         &mut bufs.k_batch,
         ctx.m,
         &bufs.attn_norm,
-        scratch_opt,
+        Some(&mut *act_scratch),
     )?;
-    cache.matmul_dense_cached(
+    cache.matmul_dense_cached_with_prequant(
         ctx.weights,
         &keys.attn_v,
         &mut bufs.v_batch,
         ctx.m,
         &bufs.attn_norm,
-        scratch_opt,
+        Some(&mut *act_scratch),
     )?;
 
     for t in 0..ctx.m {
@@ -2026,6 +2274,7 @@ fn execute_layer_attention_prefill_cached(
         v_plane[kv_start..kv_end].copy_from_slice(&bufs.v_batch);
     }
 
+    let layer_sw = resolve_layer_sliding_window(ctx.layer_windows, ctx.geom.sliding_window, layer);
     let (k_plane, v_plane) = kv_view.layer_kv(layer)?;
     gqa_causal_attention_prefill_compat(
         &mut bufs.attn_out,
@@ -2038,21 +2287,24 @@ fn execute_layer_attention_prefill_cached(
         ctx.geom.head_dim,
         ctx.seq_len,
         ctx.start_pos,
-        ctx.geom.sliding_window,
+        layer_sw,
         ctx.attn_scale,
         &mut bufs.scores_scratch,
     )?;
 
     if use_repack {
         act_scratch.prepare_batch(&bufs.attn_out, ctx.m, ctx.geom.total_q)?;
+    } else {
+        #[cfg(feature = "with-kernels")]
+        act_scratch.begin_prequant_batch(ctx.m, ctx.geom.total_q);
     }
-    cache.matmul_dense_cached(
+    cache.matmul_dense_cached_with_prequant(
         ctx.weights,
         &keys.attn_output,
         &mut bufs.o_proj,
         ctx.m,
         &bufs.attn_out,
-        use_repack.then_some(&*act_scratch),
+        Some(act_scratch),
     )?;
     for (h, &delta) in hidden.iter_mut().zip(&bufs.o_proj) {
         *h += delta;
@@ -2077,36 +2329,41 @@ fn execute_dense_ffn_prefill_cached(
     let use_repack = cache.uses_repacked_for_batch(ctx.m);
     if use_repack {
         act_scratch.prepare_batch(ffn_norm, ctx.m, ctx.geom.hidden_dim)?;
+    } else {
+        #[cfg(feature = "with-kernels")]
+        act_scratch.begin_prequant_batch(ctx.m, ctx.geom.hidden_dim);
     }
-    let norm_scratch_opt = use_repack.then_some(&*act_scratch);
-    cache.matmul_dense_cached(
+    cache.matmul_dense_cached_with_prequant(
         ctx.weights,
         &keys.ffn_gate,
         &mut gate,
         ctx.m,
         ffn_norm,
-        norm_scratch_opt,
+        Some(&mut *act_scratch),
     )?;
-    cache.matmul_dense_cached(
+    cache.matmul_dense_cached_with_prequant(
         ctx.weights,
         &keys.ffn_up,
         &mut up,
         ctx.m,
         ffn_norm,
-        norm_scratch_opt,
+        Some(&mut *act_scratch),
     )?;
     swiglu_compat(&mut act, &gate, &up)?;
 
     if use_repack {
         act_scratch.prepare_batch(&act, ctx.m, ctx.geom.ffn_dim)?;
+    } else {
+        #[cfg(feature = "with-kernels")]
+        act_scratch.begin_prequant_batch(ctx.m, ctx.geom.ffn_dim);
     }
-    cache.matmul_dense_cached(
+    cache.matmul_dense_cached_with_prequant(
         ctx.weights,
         &keys.ffn_down,
         &mut down,
         ctx.m,
         &act,
-        use_repack.then_some(&*act_scratch),
+        Some(act_scratch),
     )?;
     for (h, &d) in hidden.iter_mut().zip(&down) {
         *h += d;
@@ -2190,11 +2447,29 @@ fn run_transient_proj(
     shape: (usize, usize),
     input: &[f32],
     out: &mut [f32],
-    act_scratch: &MistralActScratch,
+    act_scratch: &mut MistralActScratch,
 ) -> Result<(), K3Error> {
     match repacked {
         Some(proj) => proj.gemm_with_scratch(out, act_scratch),
-        None => matmul_tensor(out, tensor, m_e, input, shape.0, shape.1),
+        None => {
+            #[cfg(feature = "with-kernels")]
+            {
+                matmul_tensor_with_prequant(
+                    out,
+                    tensor,
+                    m_e,
+                    input,
+                    shape.0,
+                    shape.1,
+                    Some(&mut act_scratch.prequant),
+                )
+            }
+            #[cfg(not(feature = "with-kernels"))]
+            {
+                let _ = act_scratch;
+                matmul_tensor(out, tensor, m_e, input, shape.0, shape.1)
+            }
+        }
     }
 }
 
@@ -2229,6 +2504,9 @@ fn project_expert_down_and_scatter(
         .flatten();
     if d_proj.is_some() {
         act_scratch.prepare_batch(act_slice, m_e, ffn_dim)?;
+    } else {
+        #[cfg(feature = "with-kernels")]
+        act_scratch.begin_prequant_batch(m_e, ffn_dim);
     }
     run_transient_proj(
         &d_w,
@@ -2308,6 +2586,9 @@ fn execute_active_expert_batch(
         .flatten();
     if g_proj.is_some() || u_proj.is_some() {
         act_scratch.prepare_batch(in_slice, m_e, hidden_dim)?;
+    } else {
+        #[cfg(feature = "with-kernels")]
+        act_scratch.begin_prequant_batch(m_e, hidden_dim);
     }
     run_transient_proj(
         &g_w,
@@ -2352,14 +2633,17 @@ fn execute_moe_ffn_prefill_cached(
     let use_repack = cache.uses_repacked_for_batch(ctx.m);
     if use_repack {
         act_scratch.prepare_batch(ffn_norm, ctx.m, ctx.geom.hidden_dim)?;
+    } else {
+        #[cfg(feature = "with-kernels")]
+        act_scratch.begin_prequant_batch(ctx.m, ctx.geom.hidden_dim);
     }
-    cache.matmul_dense_cached(
+    cache.matmul_dense_cached_with_prequant(
         ctx.weights,
         &keys.ffn_gate_inp,
         &mut router_logits,
         ctx.m,
         ffn_norm,
-        use_repack.then_some(&*act_scratch),
+        Some(act_scratch),
     )?;
 
     let buckets = bucket_moe_tokens(&router_logits, ctx.m, n_exp, top_k)?;

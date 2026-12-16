@@ -8,16 +8,20 @@ use jero_core::{K3Error, QuantType, TensorView};
 pub use jero_kernels_rvv::RopeScalingConfig;
 #[cfg(feature = "with-kernels")]
 use jero_kernels_rvv::{
-    AttentionMaskConfig, BaselineKernel, BlockQ8_0, BlockQ8K, VectorKernel,
-    bf16_to_f32_finite_fast, dequantize_token_row, f16_to_f32_finite_fast,
-    gqa_causal_attention_prefill_f32, gqa_causal_attention_with_scratch_f32, swiglu_f32,
-    vec_dot_bf16, vec_dot_f16, vec_dot_q4_0, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
+    AttentionMaskConfig, BaselineKernel, BlockQ8_0, BlockQ8K, PreQuantizedInput, VectorKernel,
+    bf16_to_f32_finite_fast, dequantize_row_bytes, dequantize_token_row, f16_to_f32_finite_fast,
+    gqa_causal_attention_prefill_f32, gqa_causal_attention_with_scratch_f32,
+    matmul_prequant_q8_parallel, swiglu_f32, vec_dot_bf16, vec_dot_f16, vec_dot_q4_0, vec_dot_q5_k,
+    vec_dot_q6_k, vec_dot_q8_0,
 };
 #[cfg(all(feature = "with-kernels", not(miri)))]
 use jero_kernels_rvv::{
-    QuantizedInputQ8_0, QuantizedInputQ8K, gemv_q4_0_q8_0, gemv_q4_k_q8_k, gemv_q5_k_q8_k,
-    gemv_q6_k_q8_k, gemv_q8_0_q8_0, matmul_quant_parallel, matvec_prequant_q4_0,
-    matvec_prequant_q4_k, matvec_prequant_q5_k, matvec_prequant_q6_k, matvec_prequant_q8_0,
+    QuantizedInputQ8_0, QuantizedInputQ8K, gemv_iq1_m_q8_k, gemv_iq1_s_q8_k, gemv_iq2_s_q8_k,
+    gemv_iq2_xs_q8_k, gemv_iq2_xxs_q8_k, gemv_iq3_s_q8_k, gemv_iq3_xxs_q8_k, gemv_iq4_nl_q8_0,
+    gemv_iq4_xs_q8_k, gemv_q2_k_q8_k, gemv_q3_k_q8_k, gemv_q4_0_q8_0, gemv_q4_1_q8_0,
+    gemv_q4_k_q8_k, gemv_q5_0_q8_0, gemv_q5_1_q8_0, gemv_q5_k_q8_k, gemv_q6_k_q8_k, gemv_q8_0_q8_0,
+    matvec_prequant_q4_0, matvec_prequant_q4_k, matvec_prequant_q5_k, matvec_prequant_q6_k,
+    matvec_prequant_q8_0, quantize_row_q8_0_f32, quantize_row_q8_k,
 };
 
 /// Rotary position embedding scaling configurations.
@@ -331,6 +335,53 @@ std::thread_local! {
         std::cell::RefCell::new(QuantizedInputQ8_0::new());
     static TL_Q8_K_INPUT: std::cell::RefCell<QuantizedInputQ8K> =
         std::cell::RefCell::new(QuantizedInputQ8K::new());
+    static TL_Q8_0_BLOCKS: std::cell::RefCell<Vec<BlockQ8_0>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+    static TL_Q8_K_BLOCKS: std::cell::RefCell<Vec<BlockQ8K>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[cfg(all(feature = "with-kernels", not(miri)))]
+fn dispatch_q8_0_gemv(
+    quant: QuantType,
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    q8: &[BlockQ8_0],
+) -> Result<(), K3Error> {
+    match quant {
+        QuantType::Q4_0 => gemv_q4_0_q8_0(output, weights, q8),
+        QuantType::Q4_1 => gemv_q4_1_q8_0(output, weights, q8),
+        QuantType::Q5_0 => gemv_q5_0_q8_0(output, weights, q8),
+        QuantType::Q5_1 => gemv_q5_1_q8_0(output, weights, q8),
+        QuantType::Q8_0 => gemv_q8_0_q8_0(output, weights, q8),
+        QuantType::IQ4_NL => gemv_iq4_nl_q8_0(output, weights, q8),
+        _ => unreachable!(),
+    }
+}
+
+#[cfg(all(feature = "with-kernels", not(miri)))]
+fn dispatch_q8_k_gemv(
+    quant: QuantType,
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    q8k: &[BlockQ8K],
+) -> Result<(), K3Error> {
+    match quant {
+        QuantType::Q2_K => gemv_q2_k_q8_k(output, weights, q8k),
+        QuantType::Q3_K => gemv_q3_k_q8_k(output, weights, q8k),
+        QuantType::Q4_K_M => gemv_q4_k_q8_k(output, weights, q8k),
+        QuantType::Q5_K => gemv_q5_k_q8_k(output, weights, q8k),
+        QuantType::Q6_K => gemv_q6_k_q8_k(output, weights, q8k),
+        QuantType::IQ2_XXS => gemv_iq2_xxs_q8_k(output, weights, q8k),
+        QuantType::IQ2_XS => gemv_iq2_xs_q8_k(output, weights, q8k),
+        QuantType::IQ2_S => gemv_iq2_s_q8_k(output, weights, q8k),
+        QuantType::IQ1_S => gemv_iq1_s_q8_k(output, weights, q8k),
+        QuantType::IQ1_M => gemv_iq1_m_q8_k(output, weights, q8k),
+        QuantType::IQ3_XXS => gemv_iq3_xxs_q8_k(output, weights, q8k),
+        QuantType::IQ3_S => gemv_iq3_s_q8_k(output, weights, q8k),
+        QuantType::IQ4_XS => gemv_iq4_xs_q8_k(output, weights, q8k),
+        _ => unreachable!(),
+    }
 }
 
 /// Executes a row-parallel zero-allocation `M = 1` matrix-vector product `output = weights * input`
@@ -361,42 +412,79 @@ pub(crate) fn matvec_tensor_prequant_rows_parallel(
     match weights.quant() {
         QuantType::F16 => return vec_dot_f16(output, weights, input),
         QuantType::BF16 => return vec_dot_bf16(output, weights, input),
-        QuantType::Q4_0 | QuantType::Q8_0 if cols % 32 == 0 => {
+        QuantType::Q4_0
+        | QuantType::Q4_1
+        | QuantType::Q5_0
+        | QuantType::Q5_1
+        | QuantType::Q8_0
+        | QuantType::IQ4_NL
+            if cols % 32 == 0 =>
+        {
             if let Some(q8) = small_blocks {
-                return match weights.quant() {
-                    QuantType::Q4_0 => gemv_q4_0_q8_0(output, weights, q8),
-                    QuantType::Q8_0 => gemv_q8_0_q8_0(output, weights, q8),
-                    _ => unreachable!(),
-                };
+                return dispatch_q8_0_gemv(weights.quant(), output, weights, q8);
             }
-            return TL_Q8_0_INPUT.with(|cell| {
+            if matches!(weights.quant(), QuantType::Q4_0 | QuantType::Q8_0) {
+                return TL_Q8_0_INPUT.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    guard.quantize_into(input)?;
+                    match weights.quant() {
+                        QuantType::Q4_0 => matvec_prequant_q4_0(output, weights, &guard),
+                        QuantType::Q8_0 => matvec_prequant_q8_0(output, weights, &guard),
+                        _ => unreachable!(),
+                    }
+                });
+            }
+            return TL_Q8_0_BLOCKS.with(|cell| {
                 let mut guard = cell.borrow_mut();
-                guard.quantize_into(input)?;
-                match weights.quant() {
-                    QuantType::Q4_0 => matvec_prequant_q4_0(output, weights, &guard),
-                    QuantType::Q8_0 => matvec_prequant_q8_0(output, weights, &guard),
-                    _ => unreachable!(),
+                let blocks = cols / 32;
+                if guard.len() < blocks {
+                    guard.resize(blocks, BlockQ8_0::ZERO);
                 }
+                quantize_row_q8_0_f32(input, &mut guard[..blocks])?;
+                dispatch_q8_0_gemv(weights.quant(), output, weights, &guard[..blocks])
             });
         }
-        QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K if cols % 256 == 0 => {
+        QuantType::Q2_K
+        | QuantType::Q3_K
+        | QuantType::Q4_K_M
+        | QuantType::Q5_K
+        | QuantType::Q6_K
+        | QuantType::IQ2_XXS
+        | QuantType::IQ2_XS
+        | QuantType::IQ2_S
+        | QuantType::IQ1_S
+        | QuantType::IQ1_M
+        | QuantType::IQ3_XXS
+        | QuantType::IQ3_S
+        | QuantType::IQ4_XS
+            if cols % 256 == 0 =>
+        {
             if let Some(q8k) = super_blocks {
-                return match weights.quant() {
-                    QuantType::Q4_K_M => gemv_q4_k_q8_k(output, weights, q8k),
-                    QuantType::Q5_K => gemv_q5_k_q8_k(output, weights, q8k),
-                    QuantType::Q6_K => gemv_q6_k_q8_k(output, weights, q8k),
-                    _ => unreachable!(),
-                };
+                return dispatch_q8_k_gemv(weights.quant(), output, weights, q8k);
             }
-            return TL_Q8_K_INPUT.with(|cell| {
+            if matches!(
+                weights.quant(),
+                QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K
+            ) {
+                return TL_Q8_K_INPUT.with(|cell| {
+                    let mut guard = cell.borrow_mut();
+                    guard.quantize_into(input)?;
+                    match weights.quant() {
+                        QuantType::Q4_K_M => matvec_prequant_q4_k(output, weights, &guard),
+                        QuantType::Q5_K => matvec_prequant_q5_k(output, weights, &guard),
+                        QuantType::Q6_K => matvec_prequant_q6_k(output, weights, &guard),
+                        _ => unreachable!(),
+                    }
+                });
+            }
+            return TL_Q8_K_BLOCKS.with(|cell| {
                 let mut guard = cell.borrow_mut();
-                guard.quantize_into(input)?;
-                match weights.quant() {
-                    QuantType::Q4_K_M => matvec_prequant_q4_k(output, weights, &guard),
-                    QuantType::Q5_K => matvec_prequant_q5_k(output, weights, &guard),
-                    QuantType::Q6_K => matvec_prequant_q6_k(output, weights, &guard),
-                    _ => unreachable!(),
+                let blocks = cols / 256;
+                if guard.len() < blocks {
+                    guard.resize(blocks, BlockQ8K::ZERO);
                 }
+                quantize_row_q8_k(input, &mut guard[..blocks])?;
+                dispatch_q8_k_gemv(weights.quant(), output, weights, &guard[..blocks])
             });
         }
         _ => {}
@@ -462,6 +550,40 @@ pub(crate) fn matmul_tensor(
     expected_rows: usize,
     expected_cols: usize,
 ) -> Result<(), K3Error> {
+    #[cfg(feature = "with-kernels")]
+    {
+        matmul_tensor_with_prequant(
+            output,
+            weights,
+            m,
+            input,
+            expected_rows,
+            expected_cols,
+            None,
+        )
+    }
+    #[cfg(not(feature = "with-kernels"))]
+    {
+        matmul_tensor_with_prequant(output, weights, m, input, expected_rows, expected_cols)
+    }
+}
+
+/// Executes a batched 2D matrix multiplication `output[M, rows] = input[M, cols] * weights[rows, cols]^T`
+/// across all admitted quantizations, reusing a caller-supplied [`PreQuantizedInput`] when
+/// `with-kernels` is enabled so sibling projections quantize activations only once.
+#[expect(
+    clippy::too_many_lines,
+    reason = "validates dimensions and dispatches batched prequant GEMM across all quantized formats"
+)]
+pub(crate) fn matmul_tensor_with_prequant(
+    output: &mut [f32],
+    weights: &TensorView<'_>,
+    m: usize,
+    input: &[f32],
+    expected_rows: usize,
+    expected_cols: usize,
+    #[cfg(feature = "with-kernels")] prequant: Option<&mut PreQuantizedInput>,
+) -> Result<(), K3Error> {
     if m == 0 || expected_rows == 0 || expected_cols == 0 {
         return Err(tensor_bounds_err(
             weights,
@@ -500,10 +622,24 @@ pub(crate) fn matmul_tensor(
             QuantType::F16
                 | QuantType::BF16
                 | QuantType::Q4_0
+                | QuantType::Q4_1
+                | QuantType::Q5_0
+                | QuantType::Q5_1
+                | QuantType::Q8_0
+                | QuantType::Q2_K
+                | QuantType::Q3_K
                 | QuantType::Q4_K_M
                 | QuantType::Q5_K
                 | QuantType::Q6_K
-                | QuantType::Q8_0
+                | QuantType::IQ4_NL
+                | QuantType::IQ2_XXS
+                | QuantType::IQ2_XS
+                | QuantType::IQ2_S
+                | QuantType::IQ1_S
+                | QuantType::IQ1_M
+                | QuantType::IQ3_XXS
+                | QuantType::IQ3_S
+                | QuantType::IQ4_XS
         ) {
             return Err(K3Error::CapabilityMismatch {
                 architecture: "mistral".to_owned(),
@@ -516,12 +652,34 @@ pub(crate) fn matmul_tensor(
         }
         #[cfg(not(miri))]
         if m > 1 {
-            return matmul_quant_parallel(output, weights, input, m);
+            let mut local_pq;
+            let pq = if let Some(existing) = prequant {
+                existing
+            } else {
+                local_pq = PreQuantizedInput::new();
+                local_pq.begin_batch(m, cols);
+                &mut local_pq
+            };
+            return matmul_prequant_q8_parallel(output, weights, input, pq, m);
+        }
+        #[cfg(miri)]
+        let _ = prequant;
+        let quant = weights.quant();
+        let mut dequant_buf = vec![0.0_f32; cols];
+        let raw = weights.as_bytes();
+        let blk_elems = quant.block_elements();
+        let row_bytes = (cols / blk_elems) * quant.block_bytes();
+        if raw.len() < rows * row_bytes {
+            return Err(tensor_bounds_err(
+                weights,
+                rows * row_bytes,
+                "truncated matrix payload",
+            ));
         }
         for t in 0..m {
             let x_row = &input[t * cols..(t + 1) * cols];
             let out_row = &mut output[t * rows..(t + 1) * rows];
-            match weights.quant() {
+            match quant {
                 QuantType::F16 => vec_dot_f16(out_row, weights, x_row)?,
                 QuantType::BF16 => vec_dot_bf16(out_row, weights, x_row)?,
                 QuantType::Q4_0 => vec_dot_q4_0(out_row, weights, x_row)?,
@@ -531,7 +689,19 @@ pub(crate) fn matmul_tensor(
                 QuantType::Q5_K => vec_dot_q5_k(out_row, weights, x_row)?,
                 QuantType::Q6_K => vec_dot_q6_k(out_row, weights, x_row)?,
                 QuantType::Q8_0 => vec_dot_q8_0(out_row, weights, x_row)?,
-                _ => unreachable!(),
+                _ => {
+                    #[cfg(not(miri))]
+                    if m == 1 {
+                        return matvec_tensor_prequant_rows_parallel(
+                            out_row, weights, x_row, None, None, 1,
+                        );
+                    }
+                    for (r, slot) in out_row.iter_mut().enumerate() {
+                        let slice = &raw[r * row_bytes..(r + 1) * row_bytes];
+                        dequantize_row_bytes(quant, slice, cols, &mut dequant_buf)?;
+                        *slot = BaselineKernel::new().dot_product_f32(&dequant_buf, x_row);
+                    }
+                }
             }
         }
         Ok(())

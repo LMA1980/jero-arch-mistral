@@ -897,7 +897,7 @@ fn test_dense_swa_window_eviction_kv_view_and_reference_parity() {
     assert!(recipe.prefill_step(&mut ctx_bad, &weights).is_err());
 }
 
-#[cfg(all(target_arch = "riscv64", feature = "with-kernels", not(miri)))]
+#[cfg(all(feature = "with-kernels", not(miri)))]
 fn assert_rvv_q8_matvec_parity(
     label: &str,
     quant: QuantType,
@@ -984,7 +984,7 @@ fn test_non_k_quants_and_square_matrix_disambiguation_miri() {
             .iter()
             .map(|row| row.iter().zip(&input_32).map(|(&a, &b)| a * b).sum())
             .collect();
-        #[cfg(all(target_arch = "riscv64", feature = "with-kernels", not(miri)))]
+        #[cfg(all(feature = "with-kernels", not(miri)))]
         if matches!(quant, QuantType::Q4_0 | QuantType::Q8_0) {
             assert_rvv_q8_matvec_parity(
                 "nonk matvec",
@@ -1063,7 +1063,7 @@ fn test_k_quants_matvec_and_embedding_miri() {
             .iter()
             .map(|row| row.iter().zip(&input).map(|(&a, &b)| a * b).sum())
             .collect();
-        #[cfg(all(target_arch = "riscv64", feature = "with-kernels", not(miri)))]
+        #[cfg(all(feature = "with-kernels", not(miri)))]
         {
             assert_rvv_q8_matvec_parity(
                 "k-quant matvec",
@@ -1075,7 +1075,7 @@ fn test_k_quants_matvec_and_embedding_miri() {
                 &expected_rows,
             );
         }
-        #[cfg(any(not(target_arch = "riscv64"), not(feature = "with-kernels"), miri))]
+        #[cfg(any(not(feature = "with-kernels"), miri))]
         for (r, &expected) in expected_rows.iter().enumerate() {
             assert!(
                 (out[r] - expected).abs() < 1e-2,

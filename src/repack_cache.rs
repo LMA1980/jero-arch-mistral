@@ -26,14 +26,14 @@ use crate::kernels_compat::for_each_row_partition;
 use crate::kernels_compat::matmul_tensor_with_prequant;
 #[cfg(all(feature = "with-kernels", not(miri)))]
 use crate::kernels_compat::matvec_tensor_prequant_rows_parallel;
+use crate::kernels_compat::{
+    RopeScalingConfig, decode_norm_weights, matmul_tensor, matvec_tensor_rows_parallel,
+    resolve_2d_dims, rope_inv_freq_compat, tensor_bounds_err,
+};
 #[cfg(not(feature = "with-kernels"))]
 use crate::kernels_compat::{
     aligned_partition_mid, bf16_to_f32_portable, decode_quant_row_portable, dot_f32_compat,
     f16_to_f32_portable,
-};
-use crate::kernels_compat::{
-    decode_norm_weights, matmul_tensor, matvec_tensor_rows_parallel, resolve_2d_dims,
-    tensor_bounds_err,
 };
 
 /// Required payload alignment (`128` bytes) matching `X100` `RVV` / `A100` `IME` tiles.
@@ -1199,6 +1199,82 @@ fn build_layer_tensor_keys(num_layers: usize, num_experts: usize) -> Vec<LayerTe
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedRopeScalingKey {
+    None,
+    Linear(u32),
+    Llama3Smooth {
+        factor: u32,
+        low: u32,
+        high: u32,
+        orig_ctx: usize,
+    },
+    LongRope {
+        is_long: bool,
+        orig_ctx: usize,
+        len: usize,
+        fingerprint: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedInvFreqKey {
+    head_dim: usize,
+    theta_bits: u32,
+    scaling: CachedRopeScalingKey,
+}
+
+impl CachedInvFreqKey {
+    fn from_params(
+        head_dim: usize,
+        theta: f32,
+        scaling: Option<&RopeScalingConfig>,
+        seq_len: usize,
+    ) -> Self {
+        let scaling_key = match scaling {
+            None => CachedRopeScalingKey::None,
+            Some(RopeScalingConfig::Linear { factor }) => {
+                CachedRopeScalingKey::Linear(factor.to_bits())
+            }
+            Some(RopeScalingConfig::Llama3Smooth {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            }) => CachedRopeScalingKey::Llama3Smooth {
+                factor: factor.to_bits(),
+                low: low_freq_factor.to_bits(),
+                high: high_freq_factor.to_bits(),
+                orig_ctx: *original_max_position_embeddings,
+            },
+            Some(RopeScalingConfig::LongRope {
+                short_factor,
+                long_factor,
+                original_max_position_embeddings,
+            }) => {
+                let is_long = seq_len > *original_max_position_embeddings;
+                let active = if is_long { long_factor } else { short_factor };
+                let mut fp = 0xcbf2_9ce4_8422_2325_u64;
+                for &v in active {
+                    fp ^= u64::from(v.to_bits());
+                    fp = fp.wrapping_mul(0x0100_0000_01b3);
+                }
+                CachedRopeScalingKey::LongRope {
+                    is_long,
+                    orig_ctx: *original_max_position_embeddings,
+                    len: active.len(),
+                    fingerprint: fp,
+                }
+            }
+        };
+        Self {
+            head_dim,
+            theta_bits: theta.to_bits(),
+            scaling: scaling_key,
+        }
+    }
+}
+
 /// Model-scoped cache for `Mistral` / `Mistral3` / `Mixtral` layer weights and norms.
 ///
 /// Caches decoded `f32` `attn_norm`, `ffn_norm`, and `output_norm` vectors once per model load,
@@ -1217,6 +1293,7 @@ pub struct MistralLayerCache {
     decode_scratch: ScratchWorkspace,
     layer_keys: Option<Arc<Vec<LayerTensorKeys>>>,
     key_geometry: Option<(usize, usize)>,
+    cached_inv_freq: Option<(CachedInvFreqKey, Vec<f32>)>,
     prefer_direct_rvv: bool,
     stats: MistralCacheStats,
 }
@@ -1244,9 +1321,41 @@ impl MistralLayerCache {
             decode_scratch,
             layer_keys: None,
             key_geometry: None,
+            cached_inv_freq: None,
             prefer_direct_rvv: false,
             stats: MistralCacheStats::default(),
         }
+    }
+
+    /// Returns cached `RoPE` inverse frequencies for step-invariant scaling configs (`None`,
+    /// `Linear`, `Llama3Smooth`, and same-side `LongRope` context bucket), computing `powf` only
+    /// once per model configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::CapabilityMismatch`] on invalid `RoPE` dimensions or parameters.
+    pub(crate) fn get_or_compute_inv_freq(
+        &mut self,
+        head_dim: usize,
+        theta: f32,
+        scaling: Option<&RopeScalingConfig>,
+        seq_len: usize,
+    ) -> Result<&[f32], K3Error> {
+        let key = CachedInvFreqKey::from_params(head_dim, theta, scaling, seq_len);
+        let hit = self
+            .cached_inv_freq
+            .as_ref()
+            .is_some_and(|(k, _)| *k == key);
+        if !hit {
+            let computed = rope_inv_freq_compat(head_dim, theta, scaling, seq_len)?;
+            self.cached_inv_freq = Some((key, computed));
+        }
+        Ok(self
+            .cached_inv_freq
+            .as_ref()
+            .expect("cached_inv_freq populated above")
+            .1
+            .as_slice())
     }
 
     /// Configures whether shared-cache trait paths prefer zero-repack direct RVV/matmul kernels
@@ -1390,6 +1499,7 @@ impl MistralLayerCache {
         self.norms.clear();
         self.dense_projections.clear();
         self.dense_order.clear();
+        self.cached_inv_freq = None;
         self.resident_repacked_bytes = 0;
         self.decode_scratch.reset();
         self.layer_keys = None;

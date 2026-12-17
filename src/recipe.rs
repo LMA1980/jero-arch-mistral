@@ -19,7 +19,7 @@ use crate::kernels_compat::matmul_tensor;
 #[cfg(feature = "with-kernels")]
 use crate::kernels_compat::matmul_tensor_with_prequant;
 use crate::kernels_compat::{
-    dequantize_embedding_row, fill_rope_inv_freq_compat, gqa_attention_with_scratch_compat,
+    dequantize_embedding_row, gqa_attention_with_scratch_compat,
     gqa_causal_attention_prefill_compat, resolve_2d_dims, rmsnorm_compat, rope_inv_freq_compat,
     swiglu_compat, tensor_bounds_err,
 };
@@ -837,12 +837,14 @@ impl MistralRecipe {
         let geom = req.geom;
         let mut hidden =
             embed_real_tokens_batch(req.tokens, geom.hidden_dim, geom.vocab_size, weights)?;
-        let inv_freq = rope_inv_freq_compat(
-            geom.head_dim,
-            geom.rope_theta,
-            self.rope_scaling.as_ref(),
-            req.seq_len,
-        )?;
+        let inv_freq = cache
+            .get_or_compute_inv_freq(
+                geom.head_dim,
+                geom.rope_theta,
+                self.rope_scaling.as_ref(),
+                req.seq_len,
+            )?
+            .to_vec();
         let mut kv_view = build_real_kv_view(
             geom,
             req.seq_len,
@@ -905,7 +907,7 @@ impl MistralRecipe {
                 execute_dense_ffn_prefill_cached(
                     &batch_ctx,
                     keys,
-                    &bufs.ffn_norm,
+                    &mut bufs,
                     &mut hidden,
                     cache,
                     act_scratch,
@@ -917,17 +919,17 @@ impl MistralRecipe {
             return Ok(None);
         }
 
-        let mut final_hidden = vec![0.0_f32; geom.hidden_dim];
         let last_row = &hidden[(m - 1) * geom.hidden_dim..m * geom.hidden_dim];
+        bufs.attn_norm.truncate(geom.hidden_dim);
         apply_layer_rmsnorm_cached(
             "output_norm.weight",
             last_row,
-            &mut final_hidden,
+            &mut bufs.attn_norm,
             geom.rms_eps,
             weights,
             cache,
         )?;
-        Ok(Some(final_hidden))
+        Ok(Some(bufs.attn_norm))
     }
 
     #[expect(
@@ -957,13 +959,12 @@ impl MistralRecipe {
             DecodeGemvScratch::new_in_scope(&scope, max_proj_cols, params.partitions)?;
 
         embed_real_token_into(params.token, bufs.hidden, params.geom.vocab_size, weights)?;
-        fill_rope_inv_freq_compat(
+        inv_freq.copy_from_slice(cache.get_or_compute_inv_freq(
             params.geom.head_dim,
             params.geom.rope_theta,
             self.rope_scaling.as_ref(),
             params.seq_len,
-            inv_freq,
-        )?;
+        )?);
 
         let mut kv_view = build_real_kv_view(
             params.geom,
@@ -2159,6 +2160,10 @@ struct LayerPrefillBuffers {
     attn_out: Vec<f32>,
     o_proj: Vec<f32>,
     ffn_norm: Vec<f32>,
+    ffn_gate: Vec<f32>,
+    ffn_up: Vec<f32>,
+    ffn_act: Vec<f32>,
+    ffn_down: Vec<f32>,
     scores_scratch: Vec<f32>,
 }
 
@@ -2178,6 +2183,12 @@ impl LayerPrefillBuffers {
         let hidden_elems = checked_mul(geom.hidden_dim)?;
         let q_elems = checked_mul(geom.total_q)?;
         let kv_elems = checked_mul(geom.total_kv)?;
+        let ffn_elems = if geom.moe.is_none() {
+            checked_mul(geom.ffn_dim)?
+        } else {
+            0
+        };
+        let ffn_down_elems = if geom.moe.is_none() { hidden_elems } else { 0 };
         let max_scores = if has_per_layer_windows {
             seq_len.max(1)
         } else {
@@ -2193,6 +2204,10 @@ impl LayerPrefillBuffers {
             attn_out: vec![0.0_f32; q_elems],
             o_proj: vec![0.0_f32; hidden_elems],
             ffn_norm: vec![0.0_f32; hidden_elems],
+            ffn_gate: vec![0.0_f32; ffn_elems],
+            ffn_up: vec![0.0_f32; ffn_elems],
+            ffn_act: vec![0.0_f32; ffn_elems],
+            ffn_down: vec![0.0_f32; ffn_down_elems],
             scores_scratch: vec![0.0_f32; max_scores],
         })
     }
@@ -2315,20 +2330,14 @@ fn execute_layer_attention_prefill_cached(
 fn execute_dense_ffn_prefill_cached(
     ctx: &PrefillBatchCtx<'_>,
     keys: &LayerTensorKeys,
-    ffn_norm: &[f32],
+    bufs: &mut LayerPrefillBuffers,
     hidden: &mut [f32],
     cache: &mut MistralLayerCache,
     act_scratch: &mut MistralActScratch,
 ) -> Result<(), K3Error> {
-    let ffn_elems = ctx.m * ctx.geom.ffn_dim;
-    let mut gate = vec![0.0_f32; ffn_elems];
-    let mut up = vec![0.0_f32; ffn_elems];
-    let mut act = vec![0.0_f32; ffn_elems];
-    let mut down = vec![0.0_f32; hidden.len()];
-
     let use_repack = cache.uses_repacked_for_batch(ctx.m);
     if use_repack {
-        act_scratch.prepare_batch(ffn_norm, ctx.m, ctx.geom.hidden_dim)?;
+        act_scratch.prepare_batch(&bufs.ffn_norm, ctx.m, ctx.geom.hidden_dim)?;
     } else {
         #[cfg(feature = "with-kernels")]
         act_scratch.begin_prequant_batch(ctx.m, ctx.geom.hidden_dim);
@@ -2336,23 +2345,23 @@ fn execute_dense_ffn_prefill_cached(
     cache.matmul_dense_cached_with_prequant(
         ctx.weights,
         &keys.ffn_gate,
-        &mut gate,
+        &mut bufs.ffn_gate,
         ctx.m,
-        ffn_norm,
+        &bufs.ffn_norm,
         Some(&mut *act_scratch),
     )?;
     cache.matmul_dense_cached_with_prequant(
         ctx.weights,
         &keys.ffn_up,
-        &mut up,
+        &mut bufs.ffn_up,
         ctx.m,
-        ffn_norm,
+        &bufs.ffn_norm,
         Some(&mut *act_scratch),
     )?;
-    swiglu_compat(&mut act, &gate, &up)?;
+    swiglu_compat(&mut bufs.ffn_act, &bufs.ffn_gate, &bufs.ffn_up)?;
 
     if use_repack {
-        act_scratch.prepare_batch(&act, ctx.m, ctx.geom.ffn_dim)?;
+        act_scratch.prepare_batch(&bufs.ffn_act, ctx.m, ctx.geom.ffn_dim)?;
     } else {
         #[cfg(feature = "with-kernels")]
         act_scratch.begin_prequant_batch(ctx.m, ctx.geom.ffn_dim);
@@ -2360,12 +2369,12 @@ fn execute_dense_ffn_prefill_cached(
     cache.matmul_dense_cached_with_prequant(
         ctx.weights,
         &keys.ffn_down,
-        &mut down,
+        &mut bufs.ffn_down,
         ctx.m,
-        &act,
+        &bufs.ffn_act,
         Some(act_scratch),
     )?;
-    for (h, &d) in hidden.iter_mut().zip(&down) {
+    for (h, &d) in hidden.iter_mut().zip(&bufs.ffn_down) {
         *h += d;
     }
     Ok(())

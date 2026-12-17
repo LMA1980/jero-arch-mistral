@@ -651,7 +651,7 @@ pub(crate) fn matmul_tensor_with_prequant(
             });
         }
         #[cfg(not(miri))]
-        if m > 1 {
+        if m >= 1 {
             let mut local_pq;
             let pq = if let Some(existing) = prequant {
                 existing

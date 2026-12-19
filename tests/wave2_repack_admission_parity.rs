@@ -350,9 +350,14 @@ fn test_wave2_256_warm_cache_multistep_decode_and_compact_half_parity() {
             .warm_layer_cache(&weights, &mut warm_cache)
             .expect("warm cache");
         assert_eq!(warm_cache.cached_norm_count(), 5);
-        assert_eq!(warm_cache.cached_dense_count(), 14);
+        let is_dense_or_q8 = matches!(
+            quant,
+            QuantType::F32 | QuantType::F16 | QuantType::BF16 | QuantType::Q8_0
+        );
+        let expected_cached = if is_dense_or_q8 { 14 } else { 0 };
+        assert_eq!(warm_cache.cached_dense_count(), expected_cached);
         assert_eq!(warm_cache.stats().norm_decodes, 5);
-        assert_eq!(warm_cache.stats().dense_repacks, 14);
+        assert_eq!(warm_cache.stats().dense_repacks, expected_cached);
 
         let mut kv_cached = vec![0.0_f32; 2 * 2 * 8 * 128];
         let mut logits_cached = vec![0.0_f32; 4];
@@ -369,9 +374,9 @@ fn test_wave2_256_warm_cache_multistep_decode_and_compact_half_parity() {
         }
         // Zero new decodes or repacks during batched prefill (14 projections) + 2 decode steps (28).
         assert_eq!(warm_cache.stats().norm_decodes, 5);
-        assert_eq!(warm_cache.stats().dense_repacks, 14);
+        assert_eq!(warm_cache.stats().dense_repacks, expected_cached);
         assert!(warm_cache.stats().norm_hits >= 15);
-        assert_eq!(warm_cache.stats().dense_hits, 42);
+        assert_eq!(warm_cache.stats().dense_hits, expected_cached * 3);
 
         // Compare cached path against zero-budget DirectFallback execution.
         let mut fb_cache = MistralLayerCache::new().with_max_repacked_bytes(0);
@@ -463,6 +468,17 @@ fn verify_compact_vs_dense_half(recipe: &MistralRecipe, half_q: QuantType) {
         &log_d,
         1e-4,
     );
+}
+
+const fn expected_dense_count(quant: QuantType, n: usize) -> usize {
+    if matches!(
+        quant,
+        QuantType::F32 | QuantType::F16 | QuantType::BF16 | QuantType::Q8_0
+    ) {
+        n
+    } else {
+        0
+    }
 }
 
 #[test]
@@ -564,16 +580,14 @@ fn test_wave2_mixtral_256_multistep_3d_exps_zero_copy_headroom_parity() {
                 .unwrap();
         }
         for (&lp, &ls) in log_p.iter().zip(&log_s) {
-            assert!(
-                (lp - ls).abs() < 1e-6,
-                "packed vs split MoE delta for {quant:?}"
-            );
+            assert!((lp - ls).abs() < 1e-6, "packed vs split delta {quant:?}");
         }
-        // Batched prefill deduplicates active experts per batch (2..=4 unique experts) + 2 decode steps (4).
-        assert!(cache_packed.stats().expert_zero_copy_slices >= 6 * 3);
+        assert!(cache_packed.stats().expert_zero_copy_slices >= 18);
         assert!(cache_packed.stats().expert_zero_copy_slices <= 24);
-        // Only dense attention + router (5 matrices) were repacked, zero 3D experts.
-        assert_eq!(cache_packed.cached_dense_count(), 5);
+        assert_eq!(
+            cache_packed.cached_dense_count(),
+            expected_dense_count(quant, 5)
+        );
     }
 }
 

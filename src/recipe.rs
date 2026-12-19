@@ -1107,25 +1107,28 @@ impl ArchRecipe for MistralRecipe {
                 | QuantType::F16
                 | QuantType::BF16
                 | QuantType::Q4_0
-                | QuantType::Q4_1
-                | QuantType::Q5_0
-                | QuantType::Q5_1
                 | QuantType::Q8_0
-                | QuantType::Q2_K
-                | QuantType::Q3_K
                 | QuantType::Q4_K_M
                 | QuantType::Q5_K
                 | QuantType::Q6_K
-                | QuantType::IQ4_NL
-                | QuantType::IQ2_XXS
-                | QuantType::IQ2_XS
-                | QuantType::IQ2_S
-                | QuantType::IQ1_S
-                | QuantType::IQ1_M
-                | QuantType::IQ3_XXS
-                | QuantType::IQ3_S
-                | QuantType::IQ4_XS
-        )
+        ) || (cfg!(feature = "with-kernels")
+            && matches!(
+                quant,
+                QuantType::Q4_1
+                    | QuantType::Q5_0
+                    | QuantType::Q5_1
+                    | QuantType::Q2_K
+                    | QuantType::Q3_K
+                    | QuantType::IQ4_NL
+                    | QuantType::IQ2_XXS
+                    | QuantType::IQ2_XS
+                    | QuantType::IQ2_S
+                    | QuantType::IQ1_S
+                    | QuantType::IQ1_M
+                    | QuantType::IQ3_XXS
+                    | QuantType::IQ3_S
+                    | QuantType::IQ4_XS
+            ))
     }
 
     fn prefill_step(
@@ -1591,12 +1594,23 @@ fn build_real_kv_view(
                 ),
             });
         }
+        if ctx_geom.seq_capacity < seq_len {
+            return Err(K3Error::ContextLengthExceeded {
+                requested_tokens: seq_len,
+                max_context_tokens: ctx_geom.seq_capacity,
+            });
+        }
+        let resolved_window = if has_per_layer_windows {
+            None
+        } else {
+            ctx_geom.sliding_window.or(kv_window)
+        };
         KvGeometry::new(
             geom.num_layers,
             geom.n_heads_kv,
             geom.head_dim,
             ctx_geom.seq_capacity,
-            ctx_geom.sliding_window.or(kv_window),
+            resolved_window,
         )?
     } else {
         let seq_cap = kv_cache.len() / per_tok_all_layers.max(1);

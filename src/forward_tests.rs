@@ -1380,7 +1380,12 @@ fn test_mistral_iq_and_extended_k_quants_prequant_batched_and_gemv() {
     prequant.begin_batch(m, cols);
 
     for quant in quants {
-        assert!(recipe.supports_quant(quant), "expected {quant:?} supported");
+        assert_eq!(
+            recipe.supports_quant(quant),
+            cfg!(feature = "with-kernels"),
+            "unexpected supports_quant({quant:?}) for with-kernels={}",
+            cfg!(feature = "with-kernels")
+        );
         let blk_elems = quant.block_elements();
         let blk_bytes = quant.block_bytes();
         let row_bytes = (cols / blk_elems) * blk_bytes;

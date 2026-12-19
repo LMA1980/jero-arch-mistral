@@ -843,6 +843,12 @@ fn test_all_admitted_quants_and_square_matrix_disambiguation_parity() {
     ];
 
     for quant in quants {
+        if !cfg!(feature = "with-kernels")
+            && matches!(quant, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K)
+        {
+            assert!(!recipe.supports_quant(quant));
+            continue;
+        }
         assert!(recipe.supports_quant(quant));
         let tied = quant == QuantType::Q5_K || quant == QuantType::Q4_0;
         let weights = build_dense_weights(&recipe, quant, tied);

@@ -766,9 +766,19 @@ impl<'a> DecodeGemvScratch<'a> {
 
 #[inline]
 const fn uses_direct_streaming_fallback(quant: QuantType) -> bool {
-    let is_iq = matches!(
+    matches!(
         quant,
-        QuantType::IQ2_XXS
+        QuantType::Q4_0
+            | QuantType::Q4_1
+            | QuantType::Q5_0
+            | QuantType::Q5_1
+            | QuantType::Q2_K
+            | QuantType::Q3_K
+            | QuantType::Q4_K_M
+            | QuantType::Q5_K
+            | QuantType::Q6_K
+            | QuantType::IQ4_NL
+            | QuantType::IQ2_XXS
             | QuantType::IQ2_XS
             | QuantType::IQ2_S
             | QuantType::IQ1_S
@@ -776,20 +786,7 @@ const fn uses_direct_streaming_fallback(quant: QuantType) -> bool {
             | QuantType::IQ3_XXS
             | QuantType::IQ3_S
             | QuantType::IQ4_XS
-    );
-    #[cfg(not(feature = "with-kernels"))]
-    if matches!(
-        quant,
-        QuantType::Q4_1
-            | QuantType::Q5_0
-            | QuantType::Q5_1
-            | QuantType::Q2_K
-            | QuantType::Q3_K
-            | QuantType::IQ4_NL
-    ) {
-        return true;
-    }
-    is_iq
+    )
 }
 
 /// Cached `128-byte`-aligned dense projection matrix descriptor.
@@ -2597,9 +2594,11 @@ mod tests {
         let norms_after_prefill = cache.stats().norm_decodes;
         let dense_after_prefill = cache.stats().dense_repacks;
         assert_eq!(norms_after_prefill, 3);
-        assert_eq!(dense_after_prefill, 7);
+        // Sub-8-bit Q4_0 dense projections stream directly without eager i8 expansion.
+        assert_eq!(dense_after_prefill, 0);
+        assert!(cache.stats().repack_budget_skips >= 7);
 
-        // Repeated decode steps hit cached norms and repacked matrices with zero extra work.
+        // Repeated decode steps hit cached norms with zero extra norm decodes or weight repacks.
         ctx_a.prepare_decode(1).unwrap();
         recipe
             .decode_step_with_cache(&mut ctx_a, &weights_a, &mut cache)
@@ -2609,9 +2608,8 @@ mod tests {
             .decode_step_with_cache(&mut ctx_a, &weights_a, &mut cache)
             .expect("decode 2");
         assert_eq!(cache.stats().norm_decodes, norms_after_prefill);
-        assert_eq!(cache.stats().dense_repacks, dense_after_prefill);
+        assert_eq!(cache.stats().dense_repacks, 0);
         assert!(cache.stats().norm_hits >= 6);
-        assert!(cache.stats().dense_hits >= 14);
 
         // ABA content mutation inside blk.0.attn_norm.weight triggers deterministic re-decode.
         weights_a.mutate_byte("blk.0.attn_norm.weight", 4);

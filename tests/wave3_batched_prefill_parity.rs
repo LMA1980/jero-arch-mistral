@@ -409,7 +409,15 @@ fn run_dense_quant_case(recipe: &MistralRecipe, quant: QuantType, prompt: &[u32]
     recipe
         .prefill_step_with_cache(&mut ctx_batch, &weights, &mut warm_cache)
         .expect("batched prefill");
-    assert_eq!(warm_cache.stats().dense_hits, 14);
+    let expected_dense_hits = if matches!(
+        quant,
+        QuantType::F32 | QuantType::F16 | QuantType::BF16 | QuantType::Q8_0
+    ) {
+        14
+    } else {
+        0
+    };
+    assert_eq!(warm_cache.stats().dense_hits, expected_dense_hits);
     assert_eq!(warm_cache.stats().norm_hits, 5);
     ctx_batch.prepare_decode(6).unwrap();
     recipe
@@ -613,6 +621,7 @@ fn verify_split_2d_expert_bucketing(recipe: &MistralRecipe, prompt: &[u32], n_ct
     }
     assert_eq!(split_w.call_count("blk.0.ffn_gate.3.weight"), 0);
     assert_eq!(cache_split.stats().expert_zero_copy_slices, 9);
+    // Split fixture uses F32 dense attention + router projections, which remain repacked.
     assert_eq!(cache_split.cached_dense_count(), 5);
 }
 
@@ -636,7 +645,15 @@ fn verify_packed_3d_mixtral_quant(
         .prefill_step_with_cache(&mut ctx_batch, &weights, &mut cache_batch)
         .expect("3d batched mixtral");
     assert!(cache_batch.stats().expert_zero_copy_slices <= 12);
-    assert_eq!(cache_batch.cached_dense_count(), 5);
+    let expected_cached = if matches!(
+        quant,
+        QuantType::F32 | QuantType::F16 | QuantType::BF16 | QuantType::Q8_0
+    ) {
+        5
+    } else {
+        0
+    };
+    assert_eq!(cache_batch.cached_dense_count(), expected_cached);
 
     let mut kv_seq = vec![0.0_f32; kv_len];
     let mut log_seq = vec![0.0_f32; 8];

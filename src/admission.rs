@@ -207,10 +207,18 @@ fn manifest_mentions_any(manifest: &ModelManifest, needles: &[&str]) -> bool {
     false
 }
 
+#[must_use]
+fn is_llama_tagged_mixtral_manifest(manifest: &ModelManifest) -> bool {
+    manifest.architecture_id.eq_ignore_ascii_case("llama")
+        && manifest_mentions_any(manifest, &["mixtral", "8x7b", "8x22b", "moe"])
+}
+
 /// Infers the default [`MistralModelProfile`] from a [`ModelManifest`].
 #[must_use]
 pub fn classify_mistral_manifest_profile(manifest: &ModelManifest) -> MistralModelProfile {
-    if manifest.architecture_id.eq_ignore_ascii_case("mixtral") {
+    if manifest.architecture_id.eq_ignore_ascii_case("mixtral")
+        || is_llama_tagged_mixtral_manifest(manifest)
+    {
         return MistralModelProfile::Mixtral8x7B;
     }
     if manifest.architecture_id.eq_ignore_ascii_case("mistral3") {
@@ -296,7 +304,9 @@ pub fn evaluate_moe_memlock_admission(
     manifest: &ModelManifest,
     limit_memlock_bytes: u64,
 ) -> Result<(), K3Error> {
-    if !manifest.architecture_id.eq_ignore_ascii_case("mixtral") {
+    if !manifest.architecture_id.eq_ignore_ascii_case("mixtral")
+        && !is_llama_tagged_mixtral_manifest(manifest)
+    {
         return Ok(());
     }
 
@@ -381,7 +391,8 @@ pub fn verify_mistral_admission_with_scratch(
     if !matches!(
         manifest.architecture_id.to_ascii_lowercase().as_str(),
         "mixtral" | "mistral3" | "mistral"
-    ) {
+    ) && !is_llama_tagged_mixtral_manifest(manifest)
+    {
         return Ok(MemlockBudgetReport {
             weight_bytes: 0,
             kv_bytes: 0,
@@ -418,7 +429,11 @@ pub fn verify_mistral_recipe_admission(
     batch_tokens: usize,
 ) -> Result<MemlockBudgetReport, K3Error> {
     let limit = normalize_memlock_limit(limit_memlock_bytes);
-    let profile = classify_mistral_manifest_profile(manifest);
+    let profile = if recipe.num_experts.unwrap_or(0) > 0 {
+        MistralModelProfile::Mixtral8x7B
+    } else {
+        classify_mistral_manifest_profile(manifest)
+    };
     let weight_bytes_raw = if manifest.weight_size_bytes > 0 {
         manifest.weight_size_bytes
     } else {
@@ -625,11 +640,12 @@ pub fn validate_gguf_tokenizer_and_lm_head(
     logits_len: Option<usize>,
 ) -> Result<MistralVocabContract, K3Error> {
     let arch = gguf.architecture();
-    if !matches!(arch, "mistral" | "mistral3" | "mixtral") {
+    let is_llama_moe = arch == "llama" && gguf.metadata().expert_count().is_some_and(|c| c > 0);
+    if !matches!(arch, "mistral" | "mistral3" | "mixtral") && !is_llama_moe {
         return Err(K3Error::CapabilityMismatch {
             architecture: arch.to_owned(),
             reason: format!(
-                "Mistral vocab contract supports 'mistral', 'mistral3', and 'mixtral', got '{arch}'"
+                "Mistral vocab contract supports 'mistral', 'mistral3', 'mixtral', and llama-tagged MoE, got '{arch}'"
             ),
         });
     }
@@ -1073,6 +1089,23 @@ mod tests {
         assert!(matches!(
             validate_gguf_tokenizer_and_lm_head(&bad_lm_gguf, None),
             Err(K3Error::TensorBoundsError { .. })
+        ));
+
+        // Llama-tagged Mixtral-8x7B Q4_K_M at 32k context must still enforce the 28 GiB RLIMIT_MEMLOCK ceiling.
+        let llama_mixtral = make_manifest(
+            "llama",
+            "Q4_K_M",
+            32_768,
+            0,
+            Some("mixtral-8x7b-instruct-v0.1"),
+        );
+        assert_eq!(
+            classify_mistral_manifest_profile(&llama_mixtral),
+            MistralModelProfile::Mixtral8x7B
+        );
+        assert!(matches!(
+            evaluate_moe_memlock_admission(&llama_mixtral, DEFAULT_MEMLOCK_LIMIT_BYTES),
+            Err(K3Error::InsufficientLockableMemory { .. })
         ));
     }
 }

@@ -897,7 +897,7 @@ fn test_dense_swa_window_eviction_kv_view_and_reference_parity() {
     assert!(recipe.prefill_step(&mut ctx_bad, &weights).is_err());
 }
 
-#[cfg(all(target_arch = "riscv64", feature = "with-kernels", not(miri)))]
+#[cfg(all(feature = "with-kernels", not(miri)))]
 fn assert_rvv_q8_matvec_parity(
     label: &str,
     quant: QuantType,
@@ -984,7 +984,7 @@ fn test_non_k_quants_and_square_matrix_disambiguation_miri() {
             .iter()
             .map(|row| row.iter().zip(&input_32).map(|(&a, &b)| a * b).sum())
             .collect();
-        #[cfg(all(target_arch = "riscv64", feature = "with-kernels", not(miri)))]
+        #[cfg(all(feature = "with-kernels", not(miri)))]
         if matches!(quant, QuantType::Q4_0 | QuantType::Q8_0) {
             assert_rvv_q8_matvec_parity(
                 "nonk matvec",
@@ -1063,7 +1063,7 @@ fn test_k_quants_matvec_and_embedding_miri() {
             .iter()
             .map(|row| row.iter().zip(&input).map(|(&a, &b)| a * b).sum())
             .collect();
-        #[cfg(all(target_arch = "riscv64", feature = "with-kernels", not(miri)))]
+        #[cfg(all(feature = "with-kernels", not(miri)))]
         {
             assert_rvv_q8_matvec_parity(
                 "k-quant matvec",
@@ -1075,7 +1075,7 @@ fn test_k_quants_matvec_and_embedding_miri() {
                 &expected_rows,
             );
         }
-        #[cfg(any(not(target_arch = "riscv64"), not(feature = "with-kernels"), miri))]
+        #[cfg(any(not(feature = "with-kernels"), miri))]
         for (r, &expected) in expected_rows.iter().enumerate() {
             assert!(
                 (out[r] - expected).abs() < 1e-2,
@@ -1228,9 +1228,9 @@ fn test_fail_closed_invalid_weights_and_bounds() {
     let mut bad_quant = build_dense_weights(&recipe, QuantType::F32, false);
     bad_quant.insert_raw(
         "blk.0.attn_q.weight",
-        QuantType::Q2_K,
+        QuantType::MXFP4,
         vec![8, 8],
-        vec![0_u8; 84],
+        vec![0_u8; 32],
     );
     let mut ctx_q = ExecutionContext::new(&[1], 4, &mut logits, &mut good_kv).unwrap();
     assert!(recipe.prefill_step(&mut ctx_q, &bad_quant).is_err());
@@ -1238,4 +1238,189 @@ fn test_fail_closed_invalid_weights_and_bounds() {
     let mut small_logits = vec![0.0_f32; 2];
     let mut ctx_l = ExecutionContext::new(&[1], 4, &mut small_logits, &mut good_kv).unwrap();
     assert!(recipe.prefill_step(&mut ctx_l, &weights).is_err());
+}
+
+#[test]
+fn test_mixtral_llama_tagged_gguf_hydration_and_non_moe_llama_rejection() {
+    let non_moe_raw = create_synthetic_gguf_v3_with_kvs("llama", 1, &[], &[]);
+    let non_moe_gguf = GgufFile::parse(&non_moe_raw).expect("parse non-moe llama");
+    assert!(
+        MistralRecipe::from_gguf(&non_moe_gguf).is_err(),
+        "non-MoE llama must remain rejected by MistralRecipe"
+    );
+    assert!(
+        crate::validate_gguf_tokenizer_and_lm_head(&non_moe_gguf, None).is_err(),
+        "non-MoE llama must fail Mistral tokenizer admission"
+    );
+
+    let kvs = vec![
+        ("llama.block_count", GgufValue::Uint32(32)),
+        ("llama.embedding_length", GgufValue::Uint32(4096)),
+        ("llama.expert_count", GgufValue::Uint32(8)),
+        ("llama.expert_used_count", GgufValue::Uint32(2)),
+        (
+            "llama.expert_feed_forward_length",
+            GgufValue::Uint32(14_336),
+        ),
+        ("llama.attention.head_count", GgufValue::Uint32(32)),
+        ("llama.attention.head_count_kv", GgufValue::Uint32(8)),
+        ("llama.vocab_size", GgufValue::Uint32(16)),
+        ("tokenizer.ggml.model", GgufValue::String("llama")),
+        ("tokenizer.ggml.bos_token_id", GgufValue::Uint32(1)),
+        ("tokenizer.ggml.eos_token_id", GgufValue::Uint32(2)),
+    ];
+    let raw = create_synthetic_gguf_v3_with_kvs("llama", 32, &kvs, &[]);
+    let gguf = GgufFile::parse(&raw).expect("parse llama-tagged mixtral gguf");
+    let recipe = MistralRecipe::from_gguf(&gguf).expect("hydrate llama-tagged mixtral");
+    assert_eq!(recipe.architecture_id(), "mixtral");
+    assert_eq!(recipe.num_experts, Some(8));
+    assert_eq!(recipe.num_experts_per_tok, Some(2));
+    assert_eq!(recipe.ffn_dim, 14_336);
+    assert_eq!(recipe.vocab_size, 16);
+    crate::validate_gguf_tokenizer_and_lm_head(&gguf, None)
+        .expect("llama-tagged MoE vocab contract");
+}
+
+#[test]
+fn test_mistral3_yarn_temp_scale_decoupled_key_length_and_per_layer_swa() {
+    use jero_core::GgufArray;
+
+    let kvs = vec![
+        ("mistral3.block_count", GgufValue::Uint32(2)),
+        ("mistral3.embedding_length", GgufValue::Uint32(16)),
+        ("mistral3.feed_forward_length", GgufValue::Uint32(24)),
+        ("mistral3.attention.head_count", GgufValue::Uint32(2)),
+        ("mistral3.attention.head_count_kv", GgufValue::Uint32(1)),
+        ("mistral3.attention.key_length", GgufValue::Uint32(12)),
+        ("mistral3.attention.sliding_window", GgufValue::Uint32(2)),
+        (
+            "mistral3.attention.sliding_window_pattern",
+            GgufValue::Array(GgufArray::Bool(vec![true, false])),
+        ),
+        ("mistral3.rope.scaling.type", GgufValue::String("yarn")),
+        ("mistral3.rope.scaling.factor", GgufValue::Float32(4.0)),
+        (
+            "mistral3.rope.scaling.llama4_scaling_beta",
+            GgufValue::Float32(0.1),
+        ),
+        (
+            "mistral3.rope.scaling.original_context_length",
+            GgufValue::Uint32(32),
+        ),
+        ("mistral3.vocab_size", GgufValue::Uint32(16)),
+    ];
+    let raw = create_synthetic_gguf_v3_with_kvs(
+        "mistral3",
+        2,
+        &kvs,
+        &[("blk.0.attn_q.weight", QuantType::F32, &[16, 24])],
+    );
+    let gguf = GgufFile::parse(&raw).expect("parse mistral3 gguf");
+    let mut recipe = MistralRecipe::from_gguf(&gguf).expect("hydrate mistral3");
+    assert_eq!(
+        recipe.head_dim, 12,
+        "decoupled key_length != hidden_dim / n_heads"
+    );
+    assert_eq!(recipe.layer_sliding_window(0), Some(2));
+    assert_eq!(recipe.layer_sliding_window(1), None);
+    let expected_temp = 1.0_f32 + 0.1_f32 * 4.0_f32.ln();
+    assert!((recipe.attn_temp_scale - expected_temp).abs() < 1e-6);
+
+    recipe.vocab_size = 8;
+    let weights = build_dense_weights(&recipe, QuantType::F32, false);
+    let mut cache = MistralLayerCache::new();
+    let mut kv = vec![0.0_f32; 2 * 2 * 8 * recipe.head_dim];
+    let mut logits = vec![0.0_f32; recipe.vocab_size];
+    let mut ctx = ExecutionContext::new(&[1, 2, 3, 4], 8, &mut logits, &mut kv).unwrap();
+    recipe
+        .prefill_step_with_cache(&mut ctx, &weights, &mut cache)
+        .expect("mistral3 prefill");
+    ctx.prepare_decode(5).unwrap();
+    recipe
+        .decode_step_with_cache(&mut ctx, &weights, &mut cache)
+        .expect("mistral3 decode");
+    assert!(ctx.logits().iter().all(|v| v.is_finite()));
+    assert!(
+        cache.stats().norm_hits > 0,
+        "1D RMSNorm cache must be hit on decode"
+    );
+}
+
+#[cfg(feature = "with-kernels")]
+#[test]
+fn test_mistral_iq_and_extended_k_quants_prequant_batched_and_gemv() {
+    let recipe = MistralRecipe::new();
+    let quants = [
+        QuantType::Q2_K,
+        QuantType::Q3_K,
+        QuantType::Q4_1,
+        QuantType::Q5_0,
+        QuantType::Q5_1,
+        QuantType::IQ4_NL,
+        QuantType::IQ2_XXS,
+        QuantType::IQ2_XS,
+        QuantType::IQ2_S,
+        QuantType::IQ1_S,
+        QuantType::IQ1_M,
+        QuantType::IQ3_XXS,
+        QuantType::IQ3_S,
+        QuantType::IQ4_XS,
+    ];
+    let cols = 256_usize;
+    let rows = 8_usize;
+    let m = 4_usize;
+    let mut input = vec![0.0_f32; m * cols];
+    for (i, v) in input.iter_mut().enumerate() {
+        #[expect(clippy::cast_precision_loss, reason = "bounded test pattern")]
+        {
+            *v = (((i * 7 + 3) % 19) as f32 - 9.0) * 0.04;
+        }
+    }
+    let mut prequant = jero_kernels_rvv::PreQuantizedInput::new();
+    prequant.begin_batch(m, cols);
+
+    for quant in quants {
+        assert_eq!(
+            recipe.supports_quant(quant),
+            cfg!(feature = "with-kernels"),
+            "unexpected supports_quant({quant:?}) for with-kernels={}",
+            cfg!(feature = "with-kernels")
+        );
+        let blk_elems = quant.block_elements();
+        let blk_bytes = quant.block_bytes();
+        let row_bytes = (cols / blk_elems) * blk_bytes;
+        let mut raw = vec![0_u8; rows * row_bytes];
+        for (idx, b) in raw.iter_mut().enumerate() {
+            #[expect(clippy::cast_possible_truncation, reason = "bounded safe byte pattern")]
+            {
+                *b = ((idx * 11 + 3) & 0x3F) as u8;
+            }
+        }
+        let shape = [cols, rows];
+        let tv = TensorView::from_bytes("iq.weight", quant, &shape, 0, &raw).unwrap();
+        let mut batch_out = vec![0.0_f32; m * rows];
+        crate::kernels_compat::matmul_tensor_with_prequant(
+            &mut batch_out,
+            &tv,
+            m,
+            &input,
+            rows,
+            cols,
+            Some(&mut prequant),
+        )
+        .unwrap();
+        assert!(
+            batch_out.iter().all(|v| v.is_finite()),
+            "{quant:?} non-finite matmul"
+        );
+
+        let mut gemv_out = vec![0.0_f32; rows];
+        matvec_tensor(&mut gemv_out, &tv, &input[..cols]).unwrap();
+        for (r, (&g, &b)) in gemv_out.iter().zip(&batch_out[..rows]).enumerate() {
+            assert!(
+                g.is_finite() && (g - b).abs() < 1.0e-3,
+                "{quant:?} row {r} matvec={g} vs prequant_batch={b}"
+            );
+        }
+    }
 }

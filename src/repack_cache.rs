@@ -16,20 +16,24 @@ use jero_core::{K3Error, ModelWeights, QuantType, ScratchScope, ScratchWorkspace
 #[cfg(all(feature = "with-kernels", not(miri)))]
 use jero_kernels_rvv::{BlockQ8_0, BlockQ8K, quantize_row_q8_0_f32, quantize_row_q8_k};
 #[cfg(feature = "with-kernels")]
-use jero_kernels_rvv::{QuantizedActQ8, QuantizedActQ8View, RepackedWeight, gemm_repacked_rows};
+use jero_kernels_rvv::{
+    PreQuantizedInput, QuantizedActQ8, QuantizedActQ8View, RepackedWeight, gemm_repacked_rows,
+};
 
 #[cfg(feature = "with-kernels")]
 use crate::kernels_compat::for_each_row_partition;
+#[cfg(feature = "with-kernels")]
+use crate::kernels_compat::matmul_tensor_with_prequant;
 #[cfg(all(feature = "with-kernels", not(miri)))]
 use crate::kernels_compat::matvec_tensor_prequant_rows_parallel;
+use crate::kernels_compat::{
+    RopeScalingConfig, decode_norm_weights, matmul_tensor, matvec_tensor_rows_parallel,
+    resolve_2d_dims, rope_inv_freq_compat, tensor_bounds_err,
+};
 #[cfg(not(feature = "with-kernels"))]
 use crate::kernels_compat::{
     aligned_partition_mid, bf16_to_f32_portable, decode_quant_row_portable, dot_f32_compat,
     f16_to_f32_portable,
-};
-use crate::kernels_compat::{
-    decode_norm_weights, matmul_tensor, matvec_tensor_rows_parallel, resolve_2d_dims,
-    tensor_bounds_err,
 };
 
 /// Required payload alignment (`128` bytes) matching `X100` `RVV` / `A100` `IME` tiles.
@@ -154,6 +158,8 @@ pub struct ExpertSliceMeta {
 pub struct MistralActScratch {
     #[cfg(feature = "with-kernels")]
     q8: QuantizedActQ8,
+    #[cfg(feature = "with-kernels")]
+    pub(crate) prequant: PreQuantizedInput,
     #[cfg(not(feature = "with-kernels"))]
     f32_buf: Vec<f32>,
     #[cfg(not(feature = "with-kernels"))]
@@ -167,6 +173,13 @@ impl MistralActScratch {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Marks the reusable [`PreQuantizedInput`] buffer stale for a new `[m, cols]` activation batch
+    /// without re-allocating backing storage.
+    #[cfg(feature = "with-kernels")]
+    pub fn begin_prequant_batch(&mut self, m: usize, cols: usize) {
+        self.prequant.begin_batch(m, cols);
     }
 
     /// Number of token rows `M` currently staged in this scratch buffer.
@@ -230,6 +243,7 @@ impl MistralActScratch {
         }
         #[cfg(feature = "with-kernels")]
         {
+            self.prequant.begin_batch(m, cols);
             self.q8.quantize_into(act, m, cols)
         }
         #[cfg(not(feature = "with-kernels"))]
@@ -750,6 +764,34 @@ impl<'a> DecodeGemvScratch<'a> {
     }
 }
 
+#[inline]
+const fn uses_direct_streaming_fallback(quant: QuantType) -> bool {
+    let is_iq = matches!(
+        quant,
+        QuantType::IQ2_XXS
+            | QuantType::IQ2_XS
+            | QuantType::IQ2_S
+            | QuantType::IQ1_S
+            | QuantType::IQ1_M
+            | QuantType::IQ3_XXS
+            | QuantType::IQ3_S
+            | QuantType::IQ4_XS
+    );
+    #[cfg(not(feature = "with-kernels"))]
+    if matches!(
+        quant,
+        QuantType::Q4_1
+            | QuantType::Q5_0
+            | QuantType::Q5_1
+            | QuantType::Q2_K
+            | QuantType::Q3_K
+            | QuantType::IQ4_NL
+    ) {
+        return true;
+    }
+    is_iq
+}
+
 /// Cached `128-byte`-aligned dense projection matrix descriptor.
 ///
 /// Wraps `jero_kernels_rvv::RepackedWeight` under `with-kernels` and a `128-byte`-aligned
@@ -775,21 +817,47 @@ impl CachedDenseProjection {
         dense_f32_max_elems: usize,
     ) -> Result<Self, K3Error> {
         let quant = tensor.quant();
-        if !matches!(
-            quant,
-            QuantType::F32
-                | QuantType::F16
-                | QuantType::BF16
-                | QuantType::Q4_0
-                | QuantType::Q4_K_M
-                | QuantType::Q5_K
-                | QuantType::Q6_K
-                | QuantType::Q8_0
-        ) {
+        let supported = {
+            #[cfg(feature = "with-kernels")]
+            {
+                matches!(
+                    quant,
+                    QuantType::F32
+                        | QuantType::F16
+                        | QuantType::BF16
+                        | QuantType::Q4_0
+                        | QuantType::Q4_1
+                        | QuantType::Q5_0
+                        | QuantType::Q5_1
+                        | QuantType::Q8_0
+                        | QuantType::Q2_K
+                        | QuantType::Q3_K
+                        | QuantType::Q4_K_M
+                        | QuantType::Q5_K
+                        | QuantType::Q6_K
+                        | QuantType::IQ4_NL
+                )
+            }
+            #[cfg(not(feature = "with-kernels"))]
+            {
+                matches!(
+                    quant,
+                    QuantType::F32
+                        | QuantType::F16
+                        | QuantType::BF16
+                        | QuantType::Q4_0
+                        | QuantType::Q4_K_M
+                        | QuantType::Q5_K
+                        | QuantType::Q6_K
+                        | QuantType::Q8_0
+                )
+            }
+        };
+        if !supported {
             return Err(K3Error::CapabilityMismatch {
                 architecture: "mistral".to_owned(),
                 reason: format!(
-                    "unsupported quant type {} for matrix '{}'",
+                    "unsupported quant type {} for repacked matrix '{}'",
                     quant.as_str(),
                     tensor.name()
                 ),
@@ -1131,6 +1199,82 @@ fn build_layer_tensor_keys(num_layers: usize, num_experts: usize) -> Vec<LayerTe
         .collect()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CachedRopeScalingKey {
+    None,
+    Linear(u32),
+    Llama3Smooth {
+        factor: u32,
+        low: u32,
+        high: u32,
+        orig_ctx: usize,
+    },
+    LongRope {
+        is_long: bool,
+        orig_ctx: usize,
+        len: usize,
+        fingerprint: u64,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CachedInvFreqKey {
+    head_dim: usize,
+    theta_bits: u32,
+    scaling: CachedRopeScalingKey,
+}
+
+impl CachedInvFreqKey {
+    fn from_params(
+        head_dim: usize,
+        theta: f32,
+        scaling: Option<&RopeScalingConfig>,
+        seq_len: usize,
+    ) -> Self {
+        let scaling_key = match scaling {
+            None => CachedRopeScalingKey::None,
+            Some(RopeScalingConfig::Linear { factor }) => {
+                CachedRopeScalingKey::Linear(factor.to_bits())
+            }
+            Some(RopeScalingConfig::Llama3Smooth {
+                factor,
+                low_freq_factor,
+                high_freq_factor,
+                original_max_position_embeddings,
+            }) => CachedRopeScalingKey::Llama3Smooth {
+                factor: factor.to_bits(),
+                low: low_freq_factor.to_bits(),
+                high: high_freq_factor.to_bits(),
+                orig_ctx: *original_max_position_embeddings,
+            },
+            Some(RopeScalingConfig::LongRope {
+                short_factor,
+                long_factor,
+                original_max_position_embeddings,
+            }) => {
+                let is_long = seq_len > *original_max_position_embeddings;
+                let active = if is_long { long_factor } else { short_factor };
+                let mut fp = 0xcbf2_9ce4_8422_2325_u64;
+                for &v in active {
+                    fp ^= u64::from(v.to_bits());
+                    fp = fp.wrapping_mul(0x0100_0000_01b3);
+                }
+                CachedRopeScalingKey::LongRope {
+                    is_long,
+                    orig_ctx: *original_max_position_embeddings,
+                    len: active.len(),
+                    fingerprint: fp,
+                }
+            }
+        };
+        Self {
+            head_dim,
+            theta_bits: theta.to_bits(),
+            scaling: scaling_key,
+        }
+    }
+}
+
 /// Model-scoped cache for `Mistral` / `Mistral3` / `Mixtral` layer weights and norms.
 ///
 /// Caches decoded `f32` `attn_norm`, `ffn_norm`, and `output_norm` vectors once per model load,
@@ -1149,6 +1293,7 @@ pub struct MistralLayerCache {
     decode_scratch: ScratchWorkspace,
     layer_keys: Option<Arc<Vec<LayerTensorKeys>>>,
     key_geometry: Option<(usize, usize)>,
+    cached_inv_freq: Option<(CachedInvFreqKey, Vec<f32>)>,
     prefer_direct_rvv: bool,
     stats: MistralCacheStats,
 }
@@ -1176,9 +1321,41 @@ impl MistralLayerCache {
             decode_scratch,
             layer_keys: None,
             key_geometry: None,
+            cached_inv_freq: None,
             prefer_direct_rvv: false,
             stats: MistralCacheStats::default(),
         }
+    }
+
+    /// Returns cached `RoPE` inverse frequencies for step-invariant scaling configs (`None`,
+    /// `Linear`, `Llama3Smooth`, and same-side `LongRope` context bucket), computing `powf` only
+    /// once per model configuration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::CapabilityMismatch`] on invalid `RoPE` dimensions or parameters.
+    pub(crate) fn get_or_compute_inv_freq(
+        &mut self,
+        head_dim: usize,
+        theta: f32,
+        scaling: Option<&RopeScalingConfig>,
+        seq_len: usize,
+    ) -> Result<&[f32], K3Error> {
+        let key = CachedInvFreqKey::from_params(head_dim, theta, scaling, seq_len);
+        let hit = self
+            .cached_inv_freq
+            .as_ref()
+            .is_some_and(|(k, _)| *k == key);
+        if !hit {
+            let computed = rope_inv_freq_compat(head_dim, theta, scaling, seq_len)?;
+            self.cached_inv_freq = Some((key, computed));
+        }
+        Ok(self
+            .cached_inv_freq
+            .as_ref()
+            .expect("cached_inv_freq populated above")
+            .1
+            .as_slice())
     }
 
     /// Configures whether shared-cache trait paths prefer zero-repack direct RVV/matmul kernels
@@ -1295,7 +1472,7 @@ impl MistralLayerCache {
         let remaining_budget = self
             .max_repacked_bytes
             .saturating_sub(self.resident_repacked_bytes);
-        if remaining_budget == 0 {
+        if remaining_budget == 0 || uses_direct_streaming_fallback(tensor.quant()) {
             return Ok(None);
         }
         let proj = CachedDenseProjection::from_tensor_with_half_limit(
@@ -1322,6 +1499,7 @@ impl MistralLayerCache {
         self.norms.clear();
         self.dense_projections.clear();
         self.dense_order.clear();
+        self.cached_inv_freq = None;
         self.resident_repacked_bytes = 0;
         self.decode_scratch.reset();
         self.layer_keys = None;
@@ -1448,7 +1626,7 @@ impl MistralLayerCache {
             return Ok(CachedProjectionLookup::Repacked(Arc::clone(cached_proj)));
         }
 
-        if self.max_repacked_bytes == 0 {
+        if self.max_repacked_bytes == 0 || uses_direct_streaming_fallback(tensor.quant()) {
             self.stats.repack_budget_skips += 1;
             return Ok(CachedProjectionLookup::DirectFallback);
         }
@@ -1546,13 +1724,30 @@ impl MistralLayerCache {
         #[cfg(all(feature = "with-kernels", not(miri)))]
         if let Some(scratch) = pool {
             return match tensor.quant() {
-                QuantType::Q4_0 | QuantType::Q8_0 => {
+                QuantType::Q4_0
+                | QuantType::Q4_1
+                | QuantType::Q5_0
+                | QuantType::Q5_1
+                | QuantType::Q8_0
+                | QuantType::IQ4_NL => {
                     let q8 = scratch.ensure_q8_0(input)?;
                     matvec_tensor_prequant_rows_parallel(
                         output, tensor, input, q8, None, partitions,
                     )
                 }
-                QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K => {
+                QuantType::Q2_K
+                | QuantType::Q3_K
+                | QuantType::Q4_K_M
+                | QuantType::Q5_K
+                | QuantType::Q6_K
+                | QuantType::IQ2_XXS
+                | QuantType::IQ2_XS
+                | QuantType::IQ2_S
+                | QuantType::IQ1_S
+                | QuantType::IQ1_M
+                | QuantType::IQ3_XXS
+                | QuantType::IQ3_S
+                | QuantType::IQ4_XS => {
                     let q8k = scratch.ensure_q8_k(input)?;
                     matvec_tensor_prequant_rows_parallel(
                         output, tensor, input, None, q8k, partitions,
@@ -1605,6 +1800,85 @@ impl MistralLayerCache {
             CachedProjectionLookup::DirectFallback => {
                 let tv = weights.tensor(tensor_name)?;
                 Self::matvec_view_with_scratch(&tv, output, input, pool, partitions)
+            }
+        }
+    }
+
+    /// Executes batched `output[m, rows] = input[m, cols] * weights[tensor_name]^T`, caching
+    /// `tensor_name` in `128-byte` repacked storage when within budget and reusing `scratch`
+    /// (`[m, cols]`), including shared [`PreQuantizedInput`] reuse on direct/IQ fallback matrices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error`] on missing tensor, zero/misaligned batch dimensions, or kernel failure.
+    pub fn matmul_dense_cached_with_prequant(
+        &mut self,
+        weights: &dyn ModelWeights,
+        tensor_name: &str,
+        output: &mut [f32],
+        m: usize,
+        input: &[f32],
+        scratch: Option<&mut MistralActScratch>,
+    ) -> Result<(), K3Error> {
+        if m == 0
+            || output.is_empty()
+            || input.is_empty()
+            || output.len() % m != 0
+            || input.len() % m != 0
+        {
+            return Err(K3Error::TensorBoundsError {
+                tensor_name: tensor_name.to_owned(),
+                offset: 0,
+                byte_len: size_of_val(output),
+                buffer_len: size_of_val(input),
+                reason: format!(
+                    "invalid batched GEMM dimensions: m={m}, out_len={}, in_len={}",
+                    output.len(),
+                    input.len()
+                ),
+            });
+        }
+        let rows = output.len() / m;
+        let cols = input.len() / m;
+        if !self.uses_repacked_for_batch(m) {
+            self.bind_weights(weights)?;
+            let tv = weights.tensor(tensor_name)?;
+            let _ = resolve_2d_dims(&tv, rows, cols)?;
+            if self.max_repacked_bytes == 0 {
+                self.stats.repack_budget_skips += 1;
+            }
+            #[cfg(feature = "with-kernels")]
+            return matmul_tensor_with_prequant(
+                output,
+                &tv,
+                m,
+                input,
+                rows,
+                cols,
+                scratch.map(|s| &mut s.prequant),
+            );
+            #[cfg(not(feature = "with-kernels"))]
+            return matmul_tensor(output, &tv, m, input, rows, cols);
+        }
+        match self.get_or_repack_dense(weights, tensor_name, rows, cols)? {
+            CachedProjectionLookup::Repacked(proj) => match scratch {
+                Some(act) => proj.gemm_with_scratch(output, act),
+                None => proj.gemm_f32(output, input, m),
+            },
+            CachedProjectionLookup::DirectFallback => {
+                let tv = weights.tensor(tensor_name)?;
+                #[cfg(feature = "with-kernels")]
+                return matmul_tensor_with_prequant(
+                    output,
+                    &tv,
+                    m,
+                    input,
+                    rows,
+                    cols,
+                    scratch.map(|s| &mut s.prequant),
+                );
+                #[cfg(not(feature = "with-kernels"))]
+                return matmul_tensor(output, &tv, m, input, rows, cols);
             }
         }
     }
@@ -2298,11 +2572,12 @@ mod tests {
         }
 
         // Fail closed on non-admitted quant.
-        let bad_q2 = vec![0_u8; 84];
-        let bad_view = TensorView::from_bytes("bad.q2k", QuantType::Q2_K, &[256, 1], 0, &bad_q2)
-            .expect("q2 view");
-        let err = CachedDenseProjection::from_tensor_with_half_limit(&bad_view, 1, 256, 1024)
-            .expect_err("Q2_K rejected");
+        let bad_mxfp4 = vec![0_u8; 17];
+        let bad_view =
+            TensorView::from_bytes("bad.mxfp4", QuantType::MXFP4, &[32, 1], 0, &bad_mxfp4)
+                .expect("mxfp4 view");
+        let err = CachedDenseProjection::from_tensor_with_half_limit(&bad_view, 1, 32, 1024)
+            .expect_err("MXFP4 rejected");
         assert!(matches!(err, K3Error::CapabilityMismatch { .. }));
     }
 

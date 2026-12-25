@@ -1424,3 +1424,160 @@ fn test_mistral_iq_and_extended_k_quants_prequant_batched_and_gemv() {
         }
     }
 }
+
+#[test]
+fn test_mistral4_bf16_down_proj_streams_without_dense_repack_miri() {
+    let mut recipe = MistralRecipe::new_mistral4();
+    assert_eq!(recipe.architecture_id(), "mistral4");
+    assert!(recipe.streams_bf16_down_proj());
+    recipe.num_layers = 1;
+    recipe.hidden_dim = 16;
+    recipe.ffn_dim = 32;
+    recipe.n_heads_q = 2;
+    recipe.n_heads_kv = 1;
+    recipe.head_dim = 8;
+    recipe.vocab_size = 4;
+
+    let weights = build_dense_weights(&recipe, QuantType::BF16, true);
+    let mut cache = MistralLayerCache::new();
+    let mut kv = vec![0.0_f32; 2 * 4 * 8];
+    let mut logits = vec![0.0_f32; 4];
+    let mut ctx = ExecutionContext::new(&[1_u32], 4, &mut logits, &mut kv).unwrap();
+    recipe
+        .prefill_step_with_cache(&mut ctx, &weights, &mut cache)
+        .expect("mistral4 bf16 prefill");
+    assert!(ctx.logits().iter().all(|v| v.is_finite()));
+    assert!(
+        cache.stats().dense_repacks > 0,
+        "non-down BF16 projections may still cache"
+    );
+    let mut cache_no_stream = MistralLayerCache::new();
+    let mut recipe_eager = recipe.clone().with_stream_bf16_down_proj(false);
+    recipe_eager.architecture = "mistral3";
+    let mut kv_e = vec![0.0_f32; 2 * 4 * 8];
+    let mut logits_e = vec![0.0_f32; 4];
+    let mut ctx_e = ExecutionContext::new(&[1_u32], 4, &mut logits_e, &mut kv_e).unwrap();
+    recipe_eager
+        .prefill_step_with_cache(&mut ctx_e, &weights, &mut cache_no_stream)
+        .expect("eager bf16 prefill");
+    assert!(
+        cache.stats().dense_repacks < cache_no_stream.stats().dense_repacks,
+        "mistral4 must bypass dense repack for BF16 ffn_down.weight (streamed={}, eager={})",
+        cache.stats().dense_repacks,
+        cache_no_stream.stats().dense_repacks
+    );
+    assert_logits_parity(
+        "mistral4 BF16 streaming vs eager",
+        QuantType::BF16,
+        ctx.logits(),
+        ctx_e.logits(),
+        true,
+    );
+
+    let gguf_bytes = create_synthetic_gguf_v3_with_kvs(
+        "mistral4",
+        16,
+        &[
+            ("mistral4.block_count", GgufValue::Uint32(1)),
+            ("mistral4.embedding_length", GgufValue::Uint32(16)),
+            ("mistral4.feed_forward_length", GgufValue::Uint32(32)),
+            ("mistral4.attention.head_count", GgufValue::Uint32(2)),
+            ("mistral4.attention.head_count_kv", GgufValue::Uint32(1)),
+            ("mistral4.vocab_size", GgufValue::Uint32(4)),
+        ],
+        &[],
+    );
+    let gguf = GgufFile::parse(&gguf_bytes).expect("parse mistral4 gguf");
+    let hydrated = MistralRecipe::from_gguf(&gguf).expect("hydrate mistral4");
+    assert_eq!(hydrated.architecture_id(), "mistral4");
+    assert!(hydrated.streams_bf16_down_proj());
+}
+
+#[test]
+fn test_sensenova_u1_shared_and_routed_moe_prefill_decode_miri() {
+    let quant = QuantType::Q4_0;
+    let mut recipe = MistralRecipe::new_sensenova_u1()
+        .with_experts(3, 2)
+        .with_shared_experts(1, Some(32));
+    assert_eq!(recipe.architecture_id(), "sensenova_u1");
+    recipe.num_layers = 1;
+    recipe.hidden_dim = 32;
+    recipe.ffn_dim = 32;
+    recipe.n_heads_q = 2;
+    recipe.n_heads_kv = 1;
+    recipe.head_dim = 16;
+    recipe.vocab_size = 4;
+
+    let mut weights = MapWeights::default();
+    let base = build_dense_weights(&recipe, quant, true);
+    for (name, st) in base.tensors {
+        if !name.contains("ffn_gate.") && !name.contains("ffn_up.") && !name.contains("ffn_down.") {
+            weights.insert_raw(&name, st.quant, st.shape, st.bytes);
+        }
+    }
+    weights.insert_raw(
+        "blk.0.ffn_gate_inp.weight",
+        quant,
+        vec![32, 3],
+        encode_quant_matrix(quant, 3, 32, 51),
+    );
+    for proj in ["gate", "up", "down"] {
+        let mut stacked = Vec::new();
+        for e in 0..3_u32 {
+            stacked.extend_from_slice(&encode_quant_matrix(
+                quant,
+                32,
+                32,
+                300 + e * 17 + u32::from(proj.as_bytes()[0]),
+            ));
+        }
+        weights.insert_raw(
+            &format!("blk.0.ffn_{proj}_exps.weight"),
+            quant,
+            vec![32, 32, 3],
+            stacked,
+        );
+        weights.insert_raw(
+            &format!("blk.0.ffn_{proj}_shexp.weight"),
+            quant,
+            vec![32, 32],
+            encode_quant_matrix(quant, 32, 32, 400 + u32::from(proj.as_bytes()[0])),
+        );
+    }
+
+    let mut kv = vec![0.0_f32; 2 * 4 * 16];
+    let mut logits = vec![0.0_f32; 4];
+    let mut ctx_prefill = ExecutionContext::new(&[1_u32, 2_u32], 4, &mut logits, &mut kv).unwrap();
+    recipe
+        .prefill_step(&mut ctx_prefill, &weights)
+        .expect("sensenova_u1 prefill");
+    assert!(ctx_prefill.logits().iter().all(|v| v.is_finite()));
+
+    ctx_prefill.prepare_decode(3).unwrap();
+    recipe
+        .decode_step(&mut ctx_prefill, &weights)
+        .expect("sensenova_u1 decode");
+    assert!(ctx_prefill.logits().iter().all(|v| v.is_finite()));
+
+    let gguf_bytes = create_synthetic_gguf_v3_with_kvs(
+        "sensenova_u1",
+        32,
+        &[
+            ("sensenova_u1.block_count", GgufValue::Uint32(1)),
+            ("sensenova_u1.embedding_length", GgufValue::Uint32(32)),
+            ("sensenova_u1.feed_forward_length", GgufValue::Uint32(32)),
+            ("sensenova_u1.attention.head_count", GgufValue::Uint32(2)),
+            ("sensenova_u1.attention.head_count_kv", GgufValue::Uint32(1)),
+            ("sensenova_u1.expert_count", GgufValue::Uint32(3)),
+            ("sensenova_u1.expert_used_count", GgufValue::Uint32(2)),
+            ("sensenova_u1.expert_shared_count", GgufValue::Uint32(1)),
+            ("sensenova_u1.vocab_size", GgufValue::Uint32(4)),
+        ],
+        &[],
+    );
+    let gguf = GgufFile::parse(&gguf_bytes).expect("parse sensenova_u1 gguf");
+    let hydrated = MistralRecipe::from_gguf(&gguf).expect("hydrate sensenova_u1");
+    assert_eq!(hydrated.architecture_id(), "sensenova_u1");
+    assert_eq!(hydrated.num_experts, Some(3));
+    assert_eq!(hydrated.num_shared_experts, Some(1));
+}

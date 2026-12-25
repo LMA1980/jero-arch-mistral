@@ -1,15 +1,17 @@
-//! `MistralRecipe`: Architecture recipe for `Mistral`, `Mistral3` (Nemo / Small), and `Mixtral` models.
+//! `MistralRecipe`: Architecture recipe for `Mistral`, `Mistral3` (Nemo / Small), `Mistral4`,
+//! `Mixtral`, and `SenseNova-U1` models.
 //!
-//! Implements [`ArchRecipe`] supporting dynamic GGUF hydration, `Norm` `(2i, 2i+1)` rotary
-//! embeddings on both `Q` and `K`, Sliding Window Attention (`SWA`) via [`KvCacheView`],
-//! Sparse Top-`k` Mixture-of-Experts (`MoE`) routing over packed 3D or per-expert 2D weights,
+//! Implements [`ArchRecipe`] supporting dynamic GGUF and `SafeTensors` hydration, `Norm`
+//! `(2i, 2i+1)` rotary embeddings on both `Q` and `K`, Sliding Window Attention (`SWA`) via
+//! [`KvCacheView`], Sparse Top-`k` Mixture-of-Experts (`MoE`) routing with optional shared
+//! experts over packed 3D `_exps` or per-expert 2D weights, `BF16` down-projection streaming,
 //! and multi-quant parity (`F32`, `F16`, `BF16`, `Q4_0`, `Q4_K_M`, `Q5_K`, `Q6_K`, `Q8_0`)
 //! per ADR-023 and ADR-024.
 
 use jero_core::{
     ArchRecipe, ExecutionContext, GgufArray, GgufFile, GgufValue, K3Error, KvCacheView, KvGeometry,
-    ModelMetadata, ModelWeights, QuantType, SCRATCH_ALIGNMENT, ScratchScope, ScratchWorkspace,
-    TensorDescriptor, TensorView,
+    ModelMetadata, ModelWeights, QuantType, SCRATCH_ALIGNMENT, SafeTensorsFile, ScratchScope,
+    ScratchWorkspace, TensorDescriptor, TensorView,
 };
 
 use crate::admission::validate_token_id_in_vocab;
@@ -33,6 +35,7 @@ struct MistralGeometry {
     num_layers: usize,
     hidden_dim: usize,
     ffn_dim: usize,
+    shared_ffn_dim: Option<usize>,
     n_heads_q: usize,
     n_heads_kv: usize,
     head_dim: usize,
@@ -43,6 +46,15 @@ struct MistralGeometry {
     rope_theta: f32,
     sliding_window: Option<usize>,
     moe: Option<(usize, usize)>,
+}
+
+impl MistralGeometry {
+    const fn max_ffn_dim(self) -> usize {
+        match self.shared_ffn_dim {
+            Some(sh) if sh > self.ffn_dim => sh,
+            _ => self.ffn_dim,
+        }
+    }
 }
 
 /// Selects the top-`k` experts from `router_logits` without heap allocation, writing normalized
@@ -205,10 +217,10 @@ pub(crate) fn apply_norm_rope_inplace(
     Ok(())
 }
 
-/// Mistral, Mistral3, and Mixtral architecture recipe implementation.
+/// `Mistral`, `Mistral3`, `Mistral4`, `Mixtral`, and `SenseNova-U1` architecture recipe.
 #[derive(Debug, Clone)]
 pub struct MistralRecipe {
-    /// Exact architecture string (`"mistral"`, `"mistral3"`, or `"mixtral"`).
+    /// Exact architecture string (`"mistral"`, `"mistral3"`, `"mistral4"`, `"mixtral"`, or `"sensenova_u1"`).
     pub architecture: &'static str,
     /// Number of transformer layers.
     pub num_layers: usize,
@@ -240,6 +252,12 @@ pub struct MistralRecipe {
     pub num_experts: Option<usize>,
     /// Number of active experts routed per token (e.g. 2 for Mixtral).
     pub num_experts_per_tok: Option<usize>,
+    /// Number of always-active shared experts fused into `ffn_*_shexp` projections (e.g. `sensenova_u1`).
+    pub num_shared_experts: Option<usize>,
+    /// Intermediate dimension of the fused shared expert FFN (`None` defaults to `num_shared_experts * ffn_dim`).
+    pub shared_ffn_dim: Option<usize>,
+    /// When `true`, `BF16` FFN/MoE down-projections stream directly without eager dense `F32` repacking.
+    pub stream_bf16_down_proj: bool,
     /// Target worker partitions for row-parallel `M = 1` decode GEMV (`0` = auto thread count).
     pub worker_partitions: usize,
 }
@@ -271,6 +289,9 @@ impl MistralRecipe {
             layer_sliding_windows: None,
             num_experts: None,
             num_experts_per_tok: None,
+            num_shared_experts: None,
+            shared_ffn_dim: None,
+            stream_bf16_down_proj: false,
             worker_partitions: 0,
         }
     }
@@ -295,6 +316,37 @@ impl MistralRecipe {
             layer_sliding_windows: None,
             num_experts: None,
             num_experts_per_tok: None,
+            num_shared_experts: None,
+            shared_ffn_dim: None,
+            stream_bf16_down_proj: false,
+            worker_partitions: 0,
+        }
+    }
+
+    /// Creates a new `Mistral4` recipe (`"mistral4"`) enabling direct `BF16` streaming for
+    /// FFN/MoE down-projections without eager dense `F32` expansion.
+    #[must_use]
+    pub const fn new_mistral4() -> Self {
+        Self {
+            architecture: "mistral4",
+            num_layers: 40,
+            hidden_dim: 5120,
+            ffn_dim: 14_336,
+            n_heads_q: 32,
+            n_heads_kv: 8,
+            head_dim: 128,
+            vocab_size: 131_072,
+            rms_eps: 1e-5,
+            rope_theta: 1_000_000.0,
+            rope_scaling: None,
+            attn_temp_scale: 1.0,
+            sliding_window: None,
+            layer_sliding_windows: None,
+            num_experts: None,
+            num_experts_per_tok: None,
+            num_shared_experts: None,
+            shared_ffn_dim: None,
+            stream_bf16_down_proj: true,
             worker_partitions: 0,
         }
     }
@@ -319,6 +371,37 @@ impl MistralRecipe {
             layer_sliding_windows: None,
             num_experts: Some(8),
             num_experts_per_tok: Some(2),
+            num_shared_experts: None,
+            shared_ffn_dim: None,
+            stream_bf16_down_proj: false,
+            worker_partitions: 0,
+        }
+    }
+
+    /// Creates a new `SenseNova-U1` recipe (`"sensenova_u1"`) combining an always-active shared
+    /// expert with top-`k` routed experts sliced zero-copy from stacked `3D` `_exps` tensors.
+    #[must_use]
+    pub const fn new_sensenova_u1() -> Self {
+        Self {
+            architecture: "sensenova_u1",
+            num_layers: 40,
+            hidden_dim: 4096,
+            ffn_dim: 2048,
+            n_heads_q: 32,
+            n_heads_kv: 8,
+            head_dim: 128,
+            vocab_size: 131_072,
+            rms_eps: 1e-5,
+            rope_theta: 1_000_000.0,
+            rope_scaling: None,
+            attn_temp_scale: 1.0,
+            sliding_window: None,
+            layer_sliding_windows: None,
+            num_experts: Some(8),
+            num_experts_per_tok: Some(2),
+            num_shared_experts: Some(1),
+            shared_ffn_dim: None,
+            stream_bf16_down_proj: false,
             worker_partitions: 0,
         }
     }
@@ -359,6 +442,37 @@ impl MistralRecipe {
         self.num_experts = Some(num_experts);
         self.num_experts_per_tok = Some(num_experts_per_tok);
         self
+    }
+
+    /// Configures always-active shared experts fused into `ffn_*_shexp` projections.
+    #[must_use]
+    pub const fn with_shared_experts(
+        mut self,
+        num_shared_experts: usize,
+        shared_ffn_dim: Option<usize>,
+    ) -> Self {
+        self.num_shared_experts = if num_shared_experts == 0 {
+            None
+        } else {
+            Some(num_shared_experts)
+        };
+        self.shared_ffn_dim = shared_ffn_dim;
+        self
+    }
+
+    /// Configures direct zero-expansion `BF16` streaming for FFN/MoE down-projections
+    /// (enabled by default on `"mistral4"`).
+    #[must_use]
+    pub const fn with_stream_bf16_down_proj(mut self, enabled: bool) -> Self {
+        self.stream_bf16_down_proj = enabled;
+        self
+    }
+
+    /// Returns `true` when `BF16` FFN/MoE down-projections stream directly without eager
+    /// dense `F32` repacking.
+    #[must_use]
+    pub const fn streams_bf16_down_proj(&self) -> bool {
+        self.stream_bf16_down_proj
     }
 
     /// Configures the `RoPE` scaling parameters (`Linear`, `Llama3Smooth`, or `LongRope`).
@@ -416,7 +530,9 @@ impl MistralRecipe {
         } else {
             match meta.architecture() {
                 "mistral3" => Self::new_mistral3(),
+                "mistral4" => Self::new_mistral4(),
                 "mixtral" => Self::new_mixtral(),
+                "sensenova_u1" => Self::new_sensenova_u1(),
                 _ => Self::new(),
             }
         };
@@ -465,8 +581,8 @@ impl MistralRecipe {
     /// (`linear`, `yarn`, `llama3`), `YaRN` temperature scaling, and per-layer sliding window patterns
     /// alongside GGUF hyperparameters and tensor descriptors.
     ///
-    /// Accepts `"mistral"`, `"mistral3"`, `"mixtral"`, and `"llama"`-tagged `MoE` (`expert_count > 0`)
-    /// Mixtral checkpoints.
+    /// Accepts `"mistral"`, `"mistral3"`, `"mistral4"`, `"mixtral"`, `"sensenova_u1"`, and
+    /// `"llama"`-tagged `MoE` (`expert_count > 0`) Mixtral checkpoints.
     ///
     /// # Errors
     ///
@@ -475,16 +591,27 @@ impl MistralRecipe {
     pub fn from_gguf(gguf: &GgufFile<'_>) -> Result<Self, K3Error> {
         let arch = gguf.architecture();
         let is_llama_moe = arch == "llama" && gguf.metadata().expert_count().is_some_and(|c| c > 0);
-        if !matches!(arch, "mistral" | "mistral3" | "mixtral") && !is_llama_moe {
+        if !matches!(
+            arch,
+            "mistral" | "mistral3" | "mistral4" | "mixtral" | "sensenova_u1"
+        ) && !is_llama_moe
+        {
             return Err(K3Error::CapabilityMismatch {
                 architecture: arch.to_owned(),
                 reason: format!(
-                    "MistralRecipe supports 'mistral', 'mistral3', 'mixtral', and llama-tagged MoE, got '{arch}'"
+                    "MistralRecipe supports 'mistral', 'mistral3', 'mistral4', 'mixtral', 'sensenova_u1', and llama-tagged MoE, got '{arch}'"
                 ),
             });
         }
 
         let mut recipe = Self::from_metadata(gguf.metadata());
+        if let Some(shared_ffn) = gguf
+            .metadata_value(&format!("{arch}.expert_shared_feed_forward_length"))
+            .and_then(GgufValue::as_usize)
+            .filter(|&v| v > 0)
+        {
+            recipe.shared_ffn_dim = Some(shared_ffn);
+        }
         if let Some(vocab) = gguf_fallback_vocab(gguf, &recipe) {
             recipe.vocab_size = vocab;
         }
@@ -514,6 +641,83 @@ impl MistralRecipe {
         Ok(recipe)
     }
 
+    /// Hydrates a [`MistralRecipe`] from a parsed [`SafeTensorsFile`], reading architecture
+    /// hyperparameters, shared-expert metadata, `RoPE` scaling, sliding window overrides, and
+    /// optional token ID bounds from `__metadata__`.
+    ///
+    /// Accepts `"mistral"`, `"mistral3"`, `"mistral4"`, `"mixtral"`, `"sensenova_u1"`, and
+    /// `"llama"`-tagged `MoE` (`expert_count > 0`) checkpoints.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`K3Error::CapabilityMismatch`] if `st.architecture()` is not an admitted
+    /// architecture, if `rope.scaling.*` metadata is malformed, or if declared token IDs exceed
+    /// `vocab_size`.
+    pub fn from_safetensors(st: &SafeTensorsFile<'_>) -> Result<Self, K3Error> {
+        let arch = st.architecture();
+        let is_llama_moe = arch == "llama" && st.metadata().expert_count().is_some_and(|c| c > 0);
+        if !matches!(
+            arch,
+            "mistral" | "mistral3" | "mistral4" | "mixtral" | "sensenova_u1"
+        ) && !is_llama_moe
+        {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: arch.to_owned(),
+                reason: format!(
+                    "MistralRecipe supports 'mistral', 'mistral3', 'mistral4', 'mixtral', 'sensenova_u1', and llama-tagged MoE, got '{arch}'"
+                ),
+            });
+        }
+
+        let mut recipe = Self::from_metadata(st.metadata());
+        hydrate_safetensors_moe_fields(&mut recipe, st, arch);
+
+        let (rope_scaling, yarn_temp_scale) = parse_safetensors_rope_scaling(st, arch)?;
+        recipe.rope_scaling = rope_scaling;
+        if let Some(temp_scale) = yarn_temp_scale.or_else(|| {
+            read_st_positive_f32(
+                st,
+                arch,
+                &[
+                    "attention.temperature_scale",
+                    "attn_temp_scale",
+                    "attention_temperature_scale",
+                ],
+            )
+        }) {
+            recipe.attn_temp_scale = temp_scale;
+        }
+        recipe.layer_sliding_windows =
+            parse_st_sliding_window_pattern(st, arch, recipe.num_layers, recipe.sliding_window);
+
+        if recipe.vocab_size > 0 {
+            for (label, keys) in [
+                (
+                    "bos_token_id",
+                    &["tokenizer.ggml.bos_token_id", "bos_token_id"][..],
+                ),
+                (
+                    "eos_token_id",
+                    &["tokenizer.ggml.eos_token_id", "eos_token_id"][..],
+                ),
+                (
+                    "eot_token_id",
+                    &["tokenizer.ggml.eot_token_id", "eot_token_id"][..],
+                ),
+                (
+                    "padding_token_id",
+                    &["tokenizer.ggml.padding_token_id", "padding_token_id"][..],
+                ),
+            ] {
+                if let Some(tok_id) = read_st_u32(st, keys) {
+                    validate_token_id_in_vocab(arch, label, tok_id, recipe.vocab_size)?;
+                }
+            }
+        }
+
+        Ok(recipe)
+    }
+
     /// Pre-decodes 1D `RMSNorm` scales (`attn_norm`, `ffn_norm`, `output_norm`) and populates
     /// `128-byte`-aligned dense projections (`Q/K/V/O`, dense `Gate/Up/Down`, or `MoE` router)
     /// in `cache` while keeping stacked `3D` `_exps` tensors zero-copy.
@@ -527,6 +731,20 @@ impl MistralRecipe {
         cache: &mut MistralLayerCache,
     ) -> Result<(), K3Error> {
         let geom = self.effective_geometry()?;
+        let prev_stream = cache.streams_bf16_down_proj();
+        cache.set_stream_bf16_down_proj(prev_stream || self.stream_bf16_down_proj);
+        let res = self.warm_layer_cache_inner(geom, weights, cache);
+        cache.set_stream_bf16_down_proj(prev_stream);
+        res
+    }
+
+    fn warm_layer_cache_inner(
+        &self,
+        geom: MistralGeometry,
+        weights: &dyn ModelWeights,
+        cache: &mut MistralLayerCache,
+    ) -> Result<(), K3Error> {
+        let _ = self;
         cache.bind_weights(weights)?;
         let keys = cache.ensure_layer_keys(geom.num_layers, geom.moe.map_or(0, |(n, _)| n));
         let _ = cache.get_or_decode_norm(weights, "output_norm.weight", geom.hidden_dim)?;
@@ -566,6 +784,26 @@ impl MistralRecipe {
                     n_exp,
                     geom.hidden_dim,
                 )?;
+                if let Some(sh_dim) = geom.shared_ffn_dim {
+                    let _ = cache.get_or_repack_dense(
+                        weights,
+                        &layer_keys.ffn_gate_shexp,
+                        sh_dim,
+                        geom.hidden_dim,
+                    )?;
+                    let _ = cache.get_or_repack_dense(
+                        weights,
+                        &layer_keys.ffn_up_shexp,
+                        sh_dim,
+                        geom.hidden_dim,
+                    )?;
+                    let _ = cache.get_or_repack_dense(
+                        weights,
+                        &layer_keys.ffn_down_shexp,
+                        geom.hidden_dim,
+                        sh_dim,
+                    )?;
+                }
             } else {
                 let _ = cache.get_or_repack_dense(
                     weights,
@@ -629,7 +867,9 @@ impl MistralRecipe {
         let kv_geom = ctx.kv_geometry();
         let compute_logits = ctx.compute_logits();
         let mut act_scratch = MistralActScratch::new();
-        let last_hidden = self.execute_real_prefill_batch_with_cache(
+        let prev_stream = cache.streams_bf16_down_proj();
+        cache.set_stream_bf16_down_proj(prev_stream || self.stream_bf16_down_proj);
+        let last_hidden_res = self.execute_real_prefill_batch_with_cache(
             PrefillBatchRequest {
                 geom,
                 tokens: &prompt_tokens,
@@ -642,7 +882,9 @@ impl MistralRecipe {
             weights,
             cache,
             &mut act_scratch,
-        )?;
+        );
+        cache.set_stream_bf16_down_proj(prev_stream);
+        let last_hidden = last_hidden_res?;
         if compute_logits {
             let final_hidden =
                 last_hidden
@@ -713,6 +955,8 @@ impl MistralRecipe {
         };
 
         let (logits_buf, kv_buf, scratch_opt) = ctx.buffers_and_scratch_mut();
+        let prev_stream = cache.streams_bf16_down_proj();
+        cache.set_stream_bf16_down_proj(prev_stream || self.stream_bf16_down_proj);
         let exec_res = {
             let workspace = match scratch_opt {
                 Some(ws) => ws,
@@ -740,6 +984,7 @@ impl MistralRecipe {
                 &layer_keys,
             )
         };
+        cache.set_stream_bf16_down_proj(prev_stream);
         if let Some(ws) = owned_ws {
             cache.restore_decode_scratch(ws);
         }
@@ -807,10 +1052,13 @@ impl MistralRecipe {
             }
         };
 
+        let shared_ffn_dim = self.resolve_shared_ffn_dim(moe.is_some())?;
+
         Ok(MistralGeometry {
             num_layers: self.num_layers,
             hidden_dim: self.hidden_dim,
             ffn_dim: self.ffn_dim,
+            shared_ffn_dim,
             n_heads_q: self.n_heads_q,
             n_heads_kv: self.n_heads_kv,
             head_dim: self.head_dim,
@@ -822,6 +1070,34 @@ impl MistralRecipe {
             sliding_window: self.sliding_window,
             moe,
         })
+    }
+
+    fn resolve_shared_ffn_dim(&self, has_moe: bool) -> Result<Option<usize>, K3Error> {
+        let Some(n_sh) = self.num_shared_experts.filter(|&n| n > 0) else {
+            return Ok(None);
+        };
+        if !has_moe {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: self.architecture_id().to_owned(),
+                reason: "num_shared_experts requires routed MoE experts (num_experts)".to_owned(),
+            });
+        }
+        if self.shared_ffn_dim == Some(0) {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: self.architecture_id().to_owned(),
+                reason: "shared_ffn_dim must be >= 1 when num_shared_experts is enabled".to_owned(),
+            });
+        }
+        let dim = self
+            .shared_ffn_dim
+            .unwrap_or_else(|| self.ffn_dim.saturating_mul(n_sh));
+        if dim == 0 {
+            return Err(K3Error::CapabilityMismatch {
+                architecture: self.architecture_id().to_owned(),
+                reason: "shared_ffn_dim must be >= 1".to_owned(),
+            });
+        }
+        Ok(Some(dim))
     }
 
     fn execute_real_prefill_batch_with_cache(
@@ -954,7 +1230,7 @@ impl MistralRecipe {
             .geom
             .hidden_dim
             .max(params.geom.total_q)
-            .max(params.geom.ffn_dim);
+            .max(params.geom.max_ffn_dim());
         let mut gemv_pool =
             DecodeGemvScratch::new_in_scope(&scope, max_proj_cols, params.partitions)?;
 
@@ -1215,7 +1491,9 @@ fn hydrate_attention_dims(recipe: &mut MistralRecipe, meta: &ModelMetadata) {
         .filter(|&d| d >= 2)
     {
         recipe.head_dim = hd;
-    } else if let Some(q_desc) = meta.find_tensor("blk.0.attn_q.weight")
+    } else if let Some(q_desc) = meta
+        .find_tensor("blk.0.attn_q.weight")
+        .or_else(|| meta.find_tensor("model.layers.0.self_attn.q_proj.weight"))
         && let Some(q_rows) = infer_descriptor_rows(q_desc, recipe.hidden_dim)
         && recipe.n_heads_q > 0
         && q_rows % recipe.n_heads_q == 0
@@ -1226,7 +1504,9 @@ fn hydrate_attention_dims(recipe: &mut MistralRecipe, meta: &ModelMetadata) {
     }
 
     if meta.head_count_kv() == 0
-        && let Some(k_desc) = meta.find_tensor("blk.0.attn_k.weight")
+        && let Some(k_desc) = meta
+            .find_tensor("blk.0.attn_k.weight")
+            .or_else(|| meta.find_tensor("model.layers.0.self_attn.k_proj.weight"))
         && let Some(k_rows) = infer_descriptor_rows(k_desc, recipe.hidden_dim)
         && recipe.head_dim > 0
         && k_rows % recipe.head_dim == 0
@@ -1242,10 +1522,34 @@ fn hydrate_moe_and_ffn(recipe: &mut MistralRecipe, meta: &ModelMetadata) {
     if let Some(used) = meta.expert_used_count() {
         recipe.num_experts_per_tok = (used > 0).then_some(used);
     }
+    if let Some(shared) = meta.expert_shared_count() {
+        recipe.num_shared_experts = (shared > 0).then_some(shared);
+    } else if meta.find_tensor("blk.0.ffn_gate_shexp.weight").is_some()
+        || meta
+            .find_tensor("model.layers.0.mlp.shared_experts.gate_proj.weight")
+            .is_some()
+    {
+        recipe.num_shared_experts = recipe.num_shared_experts.or(Some(1));
+    }
     if recipe.num_experts.is_none() {
         recipe.num_experts_per_tok = None;
+        recipe.num_shared_experts = None;
+        recipe.shared_ffn_dim = None;
     } else if recipe.num_experts_per_tok.is_none() {
         recipe.num_experts_per_tok = Some(2);
+    }
+
+    if let Some(sh_ffn) = meta
+        .find_tensor("blk.0.ffn_gate_shexp.weight")
+        .or_else(|| meta.find_tensor("blk.0.ffn_up_shexp.weight"))
+        .or_else(|| meta.find_tensor("blk.0.ffn_down_shexp.weight"))
+        .or_else(|| meta.find_tensor("model.layers.0.mlp.shared_experts.gate_proj.weight"))
+        .or_else(|| meta.find_tensor("model.layers.0.mlp.shared_experts.up_proj.weight"))
+        .or_else(|| meta.find_tensor("model.layers.0.mlp.shared_experts.down_proj.weight"))
+        .and_then(|d| infer_descriptor_rows(d, recipe.hidden_dim))
+        .filter(|&f| f > 0)
+    {
+        recipe.shared_ffn_dim = Some(sh_ffn);
     }
 
     let explicit_ffn = if recipe.num_experts.is_some() {
@@ -1265,9 +1569,12 @@ fn hydrate_moe_and_ffn(recipe: &mut MistralRecipe, meta: &ModelMetadata) {
         .or_else(|| meta.find_tensor("blk.0.ffn_down.weight"))
         .or_else(|| meta.find_tensor("blk.0.ffn_gate.0.weight"))
         .or_else(|| meta.find_tensor("blk.0.ffn_gate_exps.0.weight"))
+        .or_else(|| meta.find_tensor("model.layers.0.mlp.gate_proj.weight"))
+        .or_else(|| meta.find_tensor("model.layers.0.mlp.experts.0.gate_proj.weight"))
         .and_then(|d| infer_descriptor_rows(d, recipe.hidden_dim))
         .or_else(|| {
             meta.find_tensor("blk.0.ffn_gate_exps.weight")
+                .or_else(|| meta.find_tensor("model.layers.0.mlp.gate_exps.weight"))
                 .and_then(|d| {
                     infer_3d_expert_ffn_dim(d.shape(), recipe.hidden_dim, recipe.num_experts)
                 })
@@ -1514,6 +1821,221 @@ fn read_positive_f32(gguf: &GgufFile<'_>, key: &str) -> Option<f32> {
         .filter(|v| v.is_finite() && *v > 0.0)
 }
 
+fn read_st_str<'a>(st: &'a SafeTensorsFile<'_>, arch: &str, suffixes: &[&str]) -> Option<&'a str> {
+    for suffix in suffixes {
+        let arch_key = format!("{arch}.{suffix}");
+        if let Some(val) = st
+            .metadata_value(&arch_key)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+        if let Some(val) = st
+            .metadata_value(suffix)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Some(val);
+        }
+    }
+    None
+}
+
+fn read_st_usize(st: &SafeTensorsFile<'_>, arch: &str, suffixes: &[&str]) -> Option<usize> {
+    read_st_str(st, arch, suffixes).and_then(|s| s.parse::<usize>().ok())
+}
+
+fn read_st_u32(st: &SafeTensorsFile<'_>, keys: &[&str]) -> Option<u32> {
+    keys.iter()
+        .find_map(|k| st.metadata_value(k))
+        .and_then(|s| s.trim().parse::<u32>().ok())
+}
+
+fn read_st_positive_f32(st: &SafeTensorsFile<'_>, arch: &str, suffixes: &[&str]) -> Option<f32> {
+    read_st_str(st, arch, suffixes)
+        .and_then(|s| s.parse::<f32>().ok())
+        .filter(|v| v.is_finite() && *v > 0.0)
+}
+
+fn hydrate_safetensors_moe_fields(
+    recipe: &mut MistralRecipe,
+    st: &SafeTensorsFile<'_>,
+    arch: &str,
+) {
+    if let Some(moe_ffn) = read_st_usize(
+        st,
+        arch,
+        &["expert_feed_forward_length", "moe_intermediate_size"],
+    )
+    .filter(|&v| v > 0)
+    {
+        recipe.ffn_dim = moe_ffn;
+    }
+    if let Some(n_shared) = read_st_usize(
+        st,
+        arch,
+        &[
+            "expert_shared_count",
+            "n_shared_experts",
+            "num_shared_experts",
+        ],
+    ) {
+        recipe.num_shared_experts = (n_shared > 0).then_some(n_shared);
+    }
+    if let Some(sh_ffn) = read_st_usize(
+        st,
+        arch,
+        &[
+            "expert_shared_feed_forward_length",
+            "shared_expert_intermediate_size",
+            "shared_ffn_dim",
+        ],
+    )
+    .filter(|&v| v > 0)
+    {
+        recipe.shared_ffn_dim = Some(sh_ffn);
+    }
+    if let Some(vocab) = read_st_usize(st, arch, &["vocab_size"]).filter(|&v| v > 0) {
+        recipe.vocab_size = vocab;
+    }
+}
+
+fn parse_safetensors_rope_scaling(
+    st: &SafeTensorsFile<'_>,
+    arch: &str,
+) -> Result<(Option<RopeScalingConfig>, Option<f32>), K3Error> {
+    let Some(scale_type) = read_st_str(st, arch, &["rope.scaling.type", "rope_scaling_type"])
+    else {
+        return Ok((None, None));
+    };
+    let factor = read_st_positive_f32(st, arch, &["rope.scaling.factor", "rope_scaling_factor"])
+        .ok_or_else(|| K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason: format!(
+                "rope scaling type '{scale_type}' requires positive finite rope scaling factor"
+            ),
+        })?;
+    match scale_type {
+        "linear" => Ok((Some(RopeScalingConfig::Linear { factor }), None)),
+        "llama3" => {
+            let low = read_st_positive_f32(
+                st,
+                arch,
+                &["rope.scaling.low_freq_factor", "low_freq_factor"],
+            )
+            .unwrap_or(1.0);
+            let high = read_st_positive_f32(
+                st,
+                arch,
+                &["rope.scaling.high_freq_factor", "high_freq_factor"],
+            )
+            .unwrap_or(4.0);
+            let orig_ctx = read_st_usize(
+                st,
+                arch,
+                &[
+                    "rope.scaling.original_context_length",
+                    "original_max_position_embeddings",
+                ],
+            )
+            .filter(|&c| c > 0)
+            .unwrap_or(8192);
+            Ok((
+                Some(RopeScalingConfig::Llama3Smooth {
+                    factor,
+                    low_freq_factor: low,
+                    high_freq_factor: high,
+                    original_max_position_embeddings: orig_ctx,
+                }),
+                None,
+            ))
+        }
+        "yarn" => {
+            let orig_ctx = read_st_usize(
+                st,
+                arch,
+                &[
+                    "rope.scaling.original_context_length",
+                    "original_max_position_embeddings",
+                ],
+            )
+            .filter(|&c| c > 0);
+            let beta_scale = read_st_positive_f32(
+                st,
+                arch,
+                &[
+                    "rope.scaling.llama4_scaling_beta",
+                    "rope.scaling.yarn_beta",
+                    "rope.scaling.yarn_log_multiplier",
+                ],
+            )
+            .unwrap_or(0.1);
+            let temp_scale = (factor > 1.0).then(|| 1.0_f32 + beta_scale * factor.ln());
+            let cfg = if let Some(ctx) = orig_ctx {
+                let beta_slow = read_st_positive_f32(
+                    st,
+                    arch,
+                    &["rope.scaling.beta_slow", "rope.scaling.yarn_beta_slow"],
+                )
+                .unwrap_or(1.0);
+                let beta_fast = read_st_positive_f32(
+                    st,
+                    arch,
+                    &["rope.scaling.beta_fast", "rope.scaling.yarn_beta_fast"],
+                )
+                .unwrap_or(32.0);
+                RopeScalingConfig::Llama3Smooth {
+                    factor,
+                    low_freq_factor: beta_slow,
+                    high_freq_factor: beta_fast,
+                    original_max_position_embeddings: ctx,
+                }
+            } else {
+                RopeScalingConfig::Linear { factor }
+            };
+            Ok((Some(cfg), temp_scale))
+        }
+        other => Err(K3Error::CapabilityMismatch {
+            architecture: arch.to_owned(),
+            reason: format!("unsupported rope.scaling.type '{other}'"),
+        }),
+    }
+}
+
+fn parse_st_sliding_window_pattern(
+    st: &SafeTensorsFile<'_>,
+    arch: &str,
+    num_layers: usize,
+    base_window: Option<usize>,
+) -> Option<Vec<Option<usize>>> {
+    if num_layers == 0 {
+        return None;
+    }
+    let pat = read_st_usize(
+        st,
+        arch,
+        &["attention.sliding_window_pattern", "sliding_window_pattern"],
+    )?;
+    if pat == 0 {
+        return Some(vec![None; num_layers]);
+    }
+    if pat == 1 {
+        return Some(vec![base_window; num_layers]);
+    }
+    Some(
+        (0..num_layers)
+            .map(|layer| {
+                if (layer + 1) % pat == 0 {
+                    None
+                } else {
+                    base_window
+                }
+            })
+            .collect(),
+    )
+}
+
 fn embed_real_token_into(
     token_id: u32,
     out: &mut [f32],
@@ -1705,32 +2227,43 @@ fn required_decode_scratch_bytes(
     partitions: usize,
 ) -> usize {
     let n_exp = geom.moe.map_or(0, |(n, _)| n);
+    let max_ffn = geom.max_ffn_dim();
     let f32_elems = geom
         .hidden_dim
         .saturating_mul(6)
         .saturating_add(geom.total_q.saturating_mul(2))
         .saturating_add(geom.total_kv.saturating_mul(2))
-        .saturating_add(geom.ffn_dim.saturating_mul(3))
+        .saturating_add(max_ffn.saturating_mul(3))
         .saturating_add(geom.head_dim / 2)
         .saturating_add(seq_len.max(1))
         .saturating_add(n_exp);
     #[cfg(feature = "with-kernels")]
     let q8_view_bytes = {
         let _ = partitions;
-        let max_cols = geom.hidden_dim.max(geom.total_q).max(geom.ffn_dim);
+        let max_cols = geom.hidden_dim.max(geom.total_q).max(max_ffn);
         let shared_q8_bytes = (max_cols / 32)
             .saturating_mul(36)
             .saturating_add((max_cols / 256).saturating_mul(292))
             .saturating_add(2 * SCRATCH_ALIGNMENT);
-        let per_layer_q8 =
+        let mut per_layer_q8 =
             jero_kernels_rvv::QuantizedActQ8View::scratch_bytes_for_row(geom.hidden_dim)
                 .saturating_mul(5)
                 .saturating_add(jero_kernels_rvv::QuantizedActQ8View::scratch_bytes_for_row(
                     geom.total_q,
                 ))
                 .saturating_add(jero_kernels_rvv::QuantizedActQ8View::scratch_bytes_for_row(
-                    geom.ffn_dim,
+                    max_ffn,
                 ));
+        if let Some(sh_dim) = geom.shared_ffn_dim {
+            per_layer_q8 = per_layer_q8
+                .saturating_add(
+                    jero_kernels_rvv::QuantizedActQ8View::scratch_bytes_for_row(geom.hidden_dim)
+                        .saturating_mul(2),
+                )
+                .saturating_add(jero_kernels_rvv::QuantizedActQ8View::scratch_bytes_for_row(
+                    sh_dim,
+                ));
+        }
         geom.num_layers
             .saturating_mul(per_layer_q8)
             .saturating_add(shared_q8_bytes)
@@ -1738,7 +2271,7 @@ fn required_decode_scratch_bytes(
     #[cfg(not(feature = "with-kernels"))]
     let q8_view_bytes = {
         let eff_parts = partitions.max(1);
-        let max_cols = geom.hidden_dim.max(geom.total_q).max(geom.ffn_dim);
+        let max_cols = geom.hidden_dim.max(geom.total_q).max(max_ffn);
         eff_parts.saturating_mul(max_cols).saturating_mul(8)
     };
     f32_elems
@@ -1868,33 +2401,96 @@ fn execute_moe_ffn_cached(
 
         MistralLayerCache::matvec_view_with_scratch(
             &g_w,
-            bufs.gate,
+            &mut bufs.gate[..geom.ffn_dim],
             bufs.ffn_norm,
             Some(gemv_pool),
             partitions,
         )?;
         MistralLayerCache::matvec_view_with_scratch(
             &u_w,
-            bufs.up,
+            &mut bufs.up[..geom.ffn_dim],
             bufs.ffn_norm,
             Some(gemv_pool),
             partitions,
         )?;
-        swiglu_compat(bufs.act, bufs.gate, bufs.up)?;
+        swiglu_compat(
+            &mut bufs.act[..geom.ffn_dim],
+            &bufs.gate[..geom.ffn_dim],
+            &bufs.up[..geom.ffn_dim],
+        )?;
         gemv_pool.invalidate();
         MistralLayerCache::matvec_view_with_scratch(
             &d_w,
             bufs.down,
-            bufs.act,
+            &bufs.act[..geom.ffn_dim],
             Some(gemv_pool),
             partitions,
         )?;
-        // Restore `ffn_norm` validity before any remaining expert's `gate`/`up`.
+        // Restore `ffn_norm` validity before any remaining expert's `gate`/`up` or shared expert.
         gemv_pool.invalidate();
 
         for (h, &delta) in bufs.hidden.iter_mut().zip(bufs.down.iter()) {
             *h += gate_weight * delta;
         }
+    }
+
+    if let Some(sh_dim) = geom.shared_ffn_dim {
+        execute_shared_expert_cached(
+            keys, sh_dim, bufs, weights, cache, scope, gemv_pool, partitions,
+        )?;
+    }
+    Ok(())
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "shares layer keys, scratch buffers, and decode pool with routed MoE FFN"
+)]
+fn execute_shared_expert_cached(
+    keys: &LayerTensorKeys,
+    sh_dim: usize,
+    bufs: &mut LayerStepBuffers<'_>,
+    weights: &dyn ModelWeights,
+    cache: &mut MistralLayerCache,
+    scope: &ScratchScope<'_>,
+    gemv_pool: &mut DecodeGemvScratch<'_>,
+    partitions: usize,
+) -> Result<(), K3Error> {
+    cache.matvec_dense_decode_pooled(
+        weights,
+        &keys.ffn_gate_shexp,
+        &mut bufs.gate[..sh_dim],
+        bufs.ffn_norm,
+        scope,
+        Some(gemv_pool),
+        partitions,
+    )?;
+    cache.matvec_dense_decode_pooled(
+        weights,
+        &keys.ffn_up_shexp,
+        &mut bufs.up[..sh_dim],
+        bufs.ffn_norm,
+        scope,
+        Some(gemv_pool),
+        partitions,
+    )?;
+    swiglu_compat(
+        &mut bufs.act[..sh_dim],
+        &bufs.gate[..sh_dim],
+        &bufs.up[..sh_dim],
+    )?;
+    gemv_pool.invalidate();
+    cache.matvec_dense_decode_pooled(
+        weights,
+        &keys.ffn_down_shexp,
+        bufs.down,
+        &bufs.act[..sh_dim],
+        scope,
+        Some(gemv_pool),
+        partitions,
+    )?;
+    for (h, &delta) in bufs.hidden.iter_mut().zip(bufs.down.iter()) {
+        *h += delta;
     }
     Ok(())
 }
@@ -1954,7 +2550,11 @@ fn project_lm_head_parallel(
 fn probe_descriptor_layers(tensors: &[TensorDescriptor]) -> usize {
     let mut max_layer = 0_usize;
     for desc in tensors {
-        if let Some(rest) = desc.name().strip_prefix("blk.")
+        let rest = desc
+            .name()
+            .strip_prefix("blk.")
+            .or_else(|| desc.name().strip_prefix("model.layers."));
+        if let Some(rest) = rest
             && let Some((idx_str, _)) = rest.split_once('.')
             && let Ok(idx) = idx_str.parse::<usize>()
         {
@@ -2003,6 +2603,7 @@ impl<'a> LayerStepBuffers<'a> {
         scope: &'a ScratchScope<'_>,
     ) -> Result<Self, K3Error> {
         let n_exp = geom.moe.map_or(0, |(n, _)| n);
+        let max_ffn = geom.max_ffn_dim();
         Ok(Self {
             hidden: scope.alloc_f32(geom.hidden_dim)?,
             final_hidden: scope.alloc_f32(geom.hidden_dim)?,
@@ -2013,9 +2614,9 @@ impl<'a> LayerStepBuffers<'a> {
             attn_out: scope.alloc_f32(geom.total_q)?,
             o_proj: scope.alloc_f32(geom.hidden_dim)?,
             ffn_norm: scope.alloc_f32(geom.hidden_dim)?,
-            gate: scope.alloc_f32(geom.ffn_dim)?,
-            up: scope.alloc_f32(geom.ffn_dim)?,
-            act: scope.alloc_f32(geom.ffn_dim)?,
+            gate: scope.alloc_f32(max_ffn)?,
+            up: scope.alloc_f32(max_ffn)?,
+            act: scope.alloc_f32(max_ffn)?,
             down: scope.alloc_f32(geom.hidden_dim)?,
             scores: scope.alloc_f32(seq_len.max(1))?,
             router_logits: scope.alloc_f32(n_exp)?,
@@ -2700,6 +3301,82 @@ fn execute_moe_ffn_prefill_cached(
             cache,
             act_scratch,
         )?;
+    }
+
+    if let Some(sh_dim) = ctx.geom.shared_ffn_dim {
+        execute_shared_expert_prefill_cached(ctx, keys, sh_dim, &mut io, cache, act_scratch)?;
+    }
+    Ok(())
+}
+
+fn execute_shared_expert_prefill_cached(
+    ctx: &PrefillBatchCtx<'_>,
+    keys: &LayerTensorKeys,
+    sh_dim: usize,
+    io: &mut MoeBatchIo<'_>,
+    cache: &mut MistralLayerCache,
+    act_scratch: &mut MistralActScratch,
+) -> Result<(), K3Error> {
+    let sh_elems = ctx
+        .m
+        .checked_mul(sh_dim)
+        .ok_or_else(|| K3Error::CapabilityMismatch {
+            architecture: "sensenova_u1".to_owned(),
+            reason: "shared expert activation buffer overflow".to_owned(),
+        })?;
+    let h_elems =
+        ctx.m
+            .checked_mul(ctx.geom.hidden_dim)
+            .ok_or_else(|| K3Error::CapabilityMismatch {
+                architecture: "sensenova_u1".to_owned(),
+                reason: "shared expert output buffer overflow".to_owned(),
+            })?;
+    let mut gate = vec![0.0_f32; sh_elems];
+    let mut up = vec![0.0_f32; sh_elems];
+    let mut act = vec![0.0_f32; sh_elems];
+    let mut down = vec![0.0_f32; h_elems];
+
+    let use_repack = cache.uses_repacked_for_batch(ctx.m);
+    if use_repack {
+        act_scratch.prepare_batch(io.ffn_norm, ctx.m, ctx.geom.hidden_dim)?;
+    } else {
+        #[cfg(feature = "with-kernels")]
+        act_scratch.begin_prequant_batch(ctx.m, ctx.geom.hidden_dim);
+    }
+    cache.matmul_dense_cached_with_prequant(
+        ctx.weights,
+        &keys.ffn_gate_shexp,
+        &mut gate,
+        ctx.m,
+        io.ffn_norm,
+        Some(&mut *act_scratch),
+    )?;
+    cache.matmul_dense_cached_with_prequant(
+        ctx.weights,
+        &keys.ffn_up_shexp,
+        &mut up,
+        ctx.m,
+        io.ffn_norm,
+        Some(&mut *act_scratch),
+    )?;
+    swiglu_compat(&mut act, &gate, &up)?;
+
+    if use_repack {
+        act_scratch.prepare_batch(&act, ctx.m, sh_dim)?;
+    } else {
+        #[cfg(feature = "with-kernels")]
+        act_scratch.begin_prequant_batch(ctx.m, sh_dim);
+    }
+    cache.matmul_dense_cached_with_prequant(
+        ctx.weights,
+        &keys.ffn_down_shexp,
+        &mut down,
+        ctx.m,
+        &act,
+        Some(act_scratch),
+    )?;
+    for (h, &delta) in io.hidden.iter_mut().zip(&down) {
+        *h += delta;
     }
     Ok(())
 }

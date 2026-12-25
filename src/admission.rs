@@ -1,9 +1,11 @@
 //! Memory admission control, Tekken/SentencePiece vocabulary validation, and `[INST]` contract
-//! checks for `Mistral`, `Mistral3` (`12B`/`24B`), and `Mixtral` models under `RLIMIT_MEMLOCK`.
+//! checks for `Mistral`, `Mistral3` (`12B`/`24B`), `Mistral4`, `Mixtral`, and `SenseNova-U1`
+//! models under `RLIMIT_MEMLOCK`.
 //!
-//! Enforces the bounded 28 GiB physical memory ceiling (`29,360,128 KB` per
-//! `/etc/security/limits.d/99-modelrunner.conf`) on the `SpacemiT` K3 target platform, preventing
-//! unprivileged kernel OOM lockups, guiding `Mixtral` deployment toward `Q4_0` or compact `MoE`
+//! Enforces the bounded 28 GiB physical memory ceiling (`29,360,128 KB`) on target platforms,
+//! preventing unprivileged kernel OOM lockups, supporting tiered zero-copy `NVMe` weight streaming
+//! (`AdaptiveZeroCopyNvme` / `ForceZeroCopyNvme`) where only KV cache and scratch arenas count
+//! against `RLIMIT_MEMLOCK`, guiding `Mixtral` deployment toward `Q4_0` or compact `MoE`
 //! architectures per ADR-037, and verifying `Mistral-Nemo-12B` / `Mistral-Small-3.2-24B` and Tekken
 //! `131,072`-vocab LM-head/stop-token contracts prior to page locking.
 
@@ -39,6 +41,21 @@ pub const SENTENCEPIECE_VOCAB_32K_EXT: usize = 32_768;
 /// Tekken BPE vocabulary size used by `Mistral-Nemo-12B` and `Mistral-Small-3.2-24B` (`131,072`).
 pub const TEKKEN_VOCAB_SIZE: usize = 131_072;
 
+/// Memory residency mode governing whether read-only checkpoint weight bytes count against
+/// `RLIMIT_MEMLOCK` during pre-flight admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum MistralResidencyMode {
+    /// Lock model weights, KV cache, and scratch workspace in physical RAM (`RLIMIT_MEMLOCK`).
+    #[default]
+    LockedRam,
+    /// Lock weights when `weights + KV + scratch <= limit`; otherwise exclude read-only
+    /// checkpoint weight bytes and verify `KV + scratch <= limit` for `NVMe` zero-copy streaming.
+    AdaptiveZeroCopyNvme,
+    /// Always exclude read-only checkpoint weight bytes from `RLIMIT_MEMLOCK` and verify only
+    /// `KV + scratch <= limit` for `NVMe` zero-copy streaming.
+    ForceZeroCopyNvme,
+}
+
 /// Canonical model size profiles covered by [`verify_mixtral_admission`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MistralModelProfile {
@@ -50,6 +67,10 @@ pub enum MistralModelProfile {
     MistralNemo12B,
     /// Dense `Mistral-Small-3.2-24B` (~24B params).
     MistralSmall24B,
+    /// `Mistral4` Sparse `MoE` (`"mistral4"`).
+    Mistral4MoE,
+    /// `SenseNova-U1` shared + routed Sparse `MoE` (`"sensenova_u1"`).
+    SenseNovaU1MoE,
 }
 
 /// Verified resident physical memory breakdown returned by admission checks.
@@ -67,6 +88,25 @@ pub struct MemlockBudgetReport {
     pub limit_bytes: u64,
     /// Remaining lockable memory headroom (`limit_bytes - total_required_bytes`).
     pub headroom_bytes: u64,
+}
+
+/// Verified residency-aware admission breakdown returned by `*_with_residency` checks.
+///
+/// Wraps [`MemlockBudgetReport`] without modifying its fields so existing callers constructing
+/// or destructuring `MemlockBudgetReport` remain source-compatible.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResidencyAdmissionReport {
+    /// Effective residency mode selected after evaluating `RLIMIT_MEMLOCK`.
+    pub effective_mode: MistralResidencyMode,
+    /// Residency mode requested by the caller.
+    pub requested_mode: MistralResidencyMode,
+    /// `true` when read-only checkpoint weight bytes were excluded from `RLIMIT_MEMLOCK`.
+    pub weights_excluded_from_memlock: bool,
+    /// Page-aligned checkpoint weight bytes (preserved even when excluded from `RLIMIT_MEMLOCK`).
+    pub mapped_weight_bytes: u64,
+    /// Locked-memory budget enforced against `RLIMIT_MEMLOCK`.
+    /// When `weights_excluded_from_memlock` is `true`, `budget.weight_bytes == 0`.
+    pub budget: MemlockBudgetReport,
 }
 
 /// Tokenizer family classification across `SentencePiece` (`32,000`/`32,768`) and `Tekken` (`131,072`).
@@ -159,22 +199,54 @@ const fn normalize_memlock_limit(limit_memlock_bytes: u64) -> u64 {
     }
 }
 
-fn check_memlock_budget(
+fn check_memlock_budget_with_residency(
     weight_bytes_raw: u64,
     kv_bytes_raw: u64,
     scratch_bytes_raw: u64,
     limit: u64,
-) -> Result<MemlockBudgetReport, K3Error> {
+    mode: MistralResidencyMode,
+) -> Result<ResidencyAdmissionReport, K3Error> {
     let weight_bytes = align_up_u64(weight_bytes_raw, 4096);
     let kv_bytes = align_up_u64(kv_bytes_raw, 4096);
     let scratch_bytes = align_up_u64(scratch_bytes_raw, 4096);
-    let total_required_bytes = weight_bytes
-        .saturating_add(kv_bytes)
-        .saturating_add(scratch_bytes);
+    let arena_required_bytes = kv_bytes.saturating_add(scratch_bytes);
+    let locked_total_bytes = weight_bytes.saturating_add(arena_required_bytes);
 
-    if total_required_bytes > limit {
+    let exclude_weights = match mode {
+        MistralResidencyMode::LockedRam => false,
+        MistralResidencyMode::AdaptiveZeroCopyNvme => locked_total_bytes > limit,
+        MistralResidencyMode::ForceZeroCopyNvme => true,
+    };
+
+    if exclude_weights {
+        if arena_required_bytes > limit {
+            return Err(K3Error::InsufficientLockableMemory {
+                required_bytes: arena_required_bytes,
+                weight_bytes: 0,
+                kv_bytes,
+                available_bytes: limit,
+                rlimit_memlock_bytes: limit,
+            });
+        }
+        return Ok(ResidencyAdmissionReport {
+            effective_mode: mode,
+            requested_mode: mode,
+            weights_excluded_from_memlock: true,
+            mapped_weight_bytes: weight_bytes,
+            budget: MemlockBudgetReport {
+                weight_bytes: 0,
+                kv_bytes,
+                scratch_bytes,
+                total_required_bytes: arena_required_bytes,
+                limit_bytes: limit,
+                headroom_bytes: limit - arena_required_bytes,
+            },
+        });
+    }
+
+    if locked_total_bytes > limit {
         return Err(K3Error::InsufficientLockableMemory {
-            required_bytes: total_required_bytes,
+            required_bytes: locked_total_bytes,
             weight_bytes,
             kv_bytes,
             available_bytes: limit,
@@ -182,13 +254,19 @@ fn check_memlock_budget(
         });
     }
 
-    Ok(MemlockBudgetReport {
-        weight_bytes,
-        kv_bytes,
-        scratch_bytes,
-        total_required_bytes,
-        limit_bytes: limit,
-        headroom_bytes: limit - total_required_bytes,
+    Ok(ResidencyAdmissionReport {
+        effective_mode: MistralResidencyMode::LockedRam,
+        requested_mode: mode,
+        weights_excluded_from_memlock: false,
+        mapped_weight_bytes: weight_bytes,
+        budget: MemlockBudgetReport {
+            weight_bytes,
+            kv_bytes,
+            scratch_bytes,
+            total_required_bytes: locked_total_bytes,
+            limit_bytes: limit,
+            headroom_bytes: limit - locked_total_bytes,
+        },
     })
 }
 
@@ -213,9 +291,34 @@ fn is_llama_tagged_mixtral_manifest(manifest: &ModelManifest) -> bool {
         && manifest_mentions_any(manifest, &["mixtral", "8x7b", "8x22b", "moe"])
 }
 
+fn is_admitted_mistral_arch(arch: &str) -> bool {
+    matches!(
+        arch.to_ascii_lowercase().as_str(),
+        "mixtral" | "mistral3" | "mistral4" | "mistral" | "sensenova_u1"
+    )
+}
+
+fn is_moe_admission_arch(manifest: &ModelManifest) -> bool {
+    manifest.architecture_id.eq_ignore_ascii_case("mixtral")
+        || manifest.architecture_id.eq_ignore_ascii_case("mistral4")
+        || manifest
+            .architecture_id
+            .eq_ignore_ascii_case("sensenova_u1")
+        || is_llama_tagged_mixtral_manifest(manifest)
+}
+
 /// Infers the default [`MistralModelProfile`] from a [`ModelManifest`].
 #[must_use]
 pub fn classify_mistral_manifest_profile(manifest: &ModelManifest) -> MistralModelProfile {
+    if manifest.architecture_id.eq_ignore_ascii_case("mistral4") {
+        return MistralModelProfile::Mistral4MoE;
+    }
+    if manifest
+        .architecture_id
+        .eq_ignore_ascii_case("sensenova_u1")
+    {
+        return MistralModelProfile::SenseNovaU1MoE;
+    }
     if manifest.architecture_id.eq_ignore_ascii_case("mixtral")
         || is_llama_tagged_mixtral_manifest(manifest)
     {
@@ -275,6 +378,24 @@ fn estimate_profile_weight_bytes(profile: MistralModelProfile, quantization: &st
             "F32" => 29_000_000_000,
             _ => 3_830_000_000,
         },
+        MistralModelProfile::Mistral4MoE => match quant.as_str() {
+            "Q4_K_M" => 72_000_000_000,
+            "Q5_K" => 86_000_000_000,
+            "Q6_K" => 100_000_000_000,
+            "Q8_0" => 130_000_000_000,
+            "F16" | "BF16" => 240_000_000_000,
+            "F32" => 480_000_000_000,
+            _ => 65_000_000_000,
+        },
+        MistralModelProfile::SenseNovaU1MoE => match quant.as_str() {
+            "Q4_K_M" => 48_000_000_000,
+            "Q5_K" => 58_000_000_000,
+            "Q6_K" => 68_000_000_000,
+            "Q8_0" => 88_000_000_000,
+            "F16" | "BF16" => 165_000_000_000,
+            "F32" => 330_000_000_000,
+            _ => 44_000_000_000,
+        },
     }
 }
 
@@ -282,19 +403,23 @@ const fn profile_kv_bytes_per_token(profile: MistralModelProfile) -> u64 {
     match profile {
         MistralModelProfile::Mixtral8x7B => MIXTRAL_KV_BYTES_PER_TOKEN,
         MistralModelProfile::Mistral7B => MISTRAL_7B_KV_BYTES_PER_TOKEN,
-        MistralModelProfile::MistralNemo12B | MistralModelProfile::MistralSmall24B => {
-            MISTRAL3_KV_BYTES_PER_TOKEN
-        }
+        MistralModelProfile::MistralNemo12B
+        | MistralModelProfile::MistralSmall24B
+        | MistralModelProfile::Mistral4MoE
+        | MistralModelProfile::SenseNovaU1MoE => MISTRAL3_KV_BYTES_PER_TOKEN,
     }
 }
 
-/// Evaluates pre-flight physical memory admission for `MoE` models (specifically Mixtral-8x7B)
-/// against the bounded `limit_memlock_bytes` ceiling.
+/// Evaluates pre-flight physical memory admission for `MoE` models (`Mixtral`, `Mistral4`, and
+/// `SenseNova-U1`) against the bounded `limit_memlock_bytes` ceiling under
+/// [`MistralResidencyMode::LockedRam`].
 ///
 /// Computes total lockable memory requirement:
 /// $$\text{TotalRequired} = \text{AlignedWeightBytes} + \text{AlignedKvBytes}$$
 ///
 /// If $\text{TotalRequired} > \text{Limit}$, admission is refused with [`K3Error::InsufficientLockableMemory`].
+/// Callers supporting zero-copy `NVMe` weight streaming should use
+/// [`evaluate_moe_memlock_admission_with_residency`].
 ///
 /// # Errors
 ///
@@ -304,29 +429,60 @@ pub fn evaluate_moe_memlock_admission(
     manifest: &ModelManifest,
     limit_memlock_bytes: u64,
 ) -> Result<(), K3Error> {
-    if !manifest.architecture_id.eq_ignore_ascii_case("mixtral")
-        && !is_llama_tagged_mixtral_manifest(manifest)
-    {
-        return Ok(());
+    evaluate_moe_memlock_admission_with_residency(
+        manifest,
+        limit_memlock_bytes,
+        MistralResidencyMode::LockedRam,
+    )
+    .map(|_| ())
+}
+
+/// Evaluates pre-flight physical memory admission for `MoE` models (`Mixtral`, `Mistral4`, and
+/// `SenseNova-U1`) under the requested [`MistralResidencyMode`].
+///
+/// Under [`MistralResidencyMode::AdaptiveZeroCopyNvme`] (when `weights + kv > limit`) or
+/// [`MistralResidencyMode::ForceZeroCopyNvme`], read-only checkpoint weight bytes are excluded
+/// from `RLIMIT_MEMLOCK` and admission enforces `aligned_kv <= limit`, failing closed with
+/// [`K3Error::InsufficientLockableMemory`] otherwise.
+///
+/// # Errors
+///
+/// Returns [`K3Error::InsufficientLockableMemory`] if required locked bytes exceed
+/// `limit_memlock_bytes` (or [`DEFAULT_MEMLOCK_LIMIT_BYTES`] when `0`).
+pub fn evaluate_moe_memlock_admission_with_residency(
+    manifest: &ModelManifest,
+    limit_memlock_bytes: u64,
+    mode: MistralResidencyMode,
+) -> Result<ResidencyAdmissionReport, K3Error> {
+    let limit = normalize_memlock_limit(limit_memlock_bytes);
+    if !is_moe_admission_arch(manifest) {
+        return Ok(ResidencyAdmissionReport {
+            effective_mode: mode,
+            requested_mode: mode,
+            weights_excluded_from_memlock: false,
+            mapped_weight_bytes: 0,
+            budget: MemlockBudgetReport {
+                weight_bytes: 0,
+                kv_bytes: 0,
+                scratch_bytes: 0,
+                total_required_bytes: 0,
+                limit_bytes: limit,
+                headroom_bytes: limit,
+            },
+        });
     }
 
-    let limit = normalize_memlock_limit(limit_memlock_bytes);
+    let profile = classify_mistral_manifest_profile(manifest);
     let weight_bytes_raw = if manifest.weight_size_bytes > 0 {
         manifest.weight_size_bytes
     } else {
-        match manifest.quantization.to_ascii_uppercase().as_str() {
-            "Q4_K_M" => 28_990_000_000,
-            "Q6_K" => 40_800_000_000,
-            "Q8_0" => 53_150_000_000,
-            "F16" | "BF16" => 100_200_000_000,
-            _ => 26_300_000_000,
-        }
+        estimate_profile_weight_bytes(profile, &manifest.quantization)
     };
     let kv_bytes_raw = manifest
         .context_length
-        .saturating_mul(MIXTRAL_KV_BYTES_PER_TOKEN);
+        .saturating_mul(profile_kv_bytes_per_token(profile));
 
-    check_memlock_budget(weight_bytes_raw, kv_bytes_raw, 0, limit).map(|_| ())
+    check_memlock_budget_with_residency(weight_bytes_raw, kv_bytes_raw, 0, limit, mode)
 }
 
 /// Estimates runtime scratch workspace bytes (`f32` hidden/FFN activations, `Q8` staging, and
@@ -377,7 +533,8 @@ pub fn verify_mixtral_admission(
 }
 
 /// Verifies pre-flight physical memory admission (`weights + KV + scratch <= ceiling`) with an
-/// explicit `scratch_bytes` allowance for `Mixtral`, `Mistral3` (`12B`/`24B`), and `Mistral`.
+/// explicit `scratch_bytes` allowance for `Mixtral`, `Mistral3` (`12B`/`24B`), `Mistral4`,
+/// `Mistral`, and `SenseNova-U1`.
 ///
 /// # Errors
 ///
@@ -387,19 +544,50 @@ pub fn verify_mistral_admission_with_scratch(
     limit_memlock_bytes: u64,
     scratch_bytes: u64,
 ) -> Result<MemlockBudgetReport, K3Error> {
+    verify_mistral_admission_with_residency(
+        manifest,
+        limit_memlock_bytes,
+        scratch_bytes,
+        MistralResidencyMode::LockedRam,
+    )
+    .map(|report| report.budget)
+}
+
+/// Verifies pre-flight physical memory admission with explicit `scratch_bytes` and
+/// [`MistralResidencyMode`] across `Mixtral`, `Mistral3` (`12B`/`24B`), `Mistral4`, `Mistral`,
+/// and `SenseNova-U1`.
+///
+/// Under [`MistralResidencyMode::AdaptiveZeroCopyNvme`] (when `weights + kv + scratch > limit`)
+/// or [`MistralResidencyMode::ForceZeroCopyNvme`], read-only checkpoint weight bytes are excluded
+/// from `RLIMIT_MEMLOCK` and admission enforces `aligned_kv + aligned_scratch <= limit`.
+///
+/// # Errors
+///
+/// Returns [`K3Error::InsufficientLockableMemory`] if required locked bytes exceed the memlock
+/// ceiling (or [`DEFAULT_MEMLOCK_LIMIT_BYTES`] when `0`).
+pub fn verify_mistral_admission_with_residency(
+    manifest: &ModelManifest,
+    limit_memlock_bytes: u64,
+    scratch_bytes: u64,
+    mode: MistralResidencyMode,
+) -> Result<ResidencyAdmissionReport, K3Error> {
     let limit = normalize_memlock_limit(limit_memlock_bytes);
-    if !matches!(
-        manifest.architecture_id.to_ascii_lowercase().as_str(),
-        "mixtral" | "mistral3" | "mistral"
-    ) && !is_llama_tagged_mixtral_manifest(manifest)
+    if !is_admitted_mistral_arch(&manifest.architecture_id)
+        && !is_llama_tagged_mixtral_manifest(manifest)
     {
-        return Ok(MemlockBudgetReport {
-            weight_bytes: 0,
-            kv_bytes: 0,
-            scratch_bytes: 0,
-            total_required_bytes: 0,
-            limit_bytes: limit,
-            headroom_bytes: limit,
+        return Ok(ResidencyAdmissionReport {
+            effective_mode: mode,
+            requested_mode: mode,
+            weights_excluded_from_memlock: false,
+            mapped_weight_bytes: 0,
+            budget: MemlockBudgetReport {
+                weight_bytes: 0,
+                kv_bytes: 0,
+                scratch_bytes: 0,
+                total_required_bytes: 0,
+                limit_bytes: limit,
+                headroom_bytes: limit,
+            },
         });
     }
 
@@ -413,7 +601,7 @@ pub fn verify_mistral_admission_with_scratch(
         .context_length
         .saturating_mul(profile_kv_bytes_per_token(profile));
 
-    check_memlock_budget(weight_bytes_raw, kv_bytes_raw, scratch_bytes, limit)
+    check_memlock_budget_with_residency(weight_bytes_raw, kv_bytes_raw, scratch_bytes, limit, mode)
 }
 
 /// Verifies pre-flight physical memory admission using exact hydrated [`MistralRecipe`] dimensions
@@ -428,8 +616,46 @@ pub fn verify_mistral_recipe_admission(
     limit_memlock_bytes: u64,
     batch_tokens: usize,
 ) -> Result<MemlockBudgetReport, K3Error> {
+    verify_mistral_recipe_admission_with_residency(
+        manifest,
+        recipe,
+        limit_memlock_bytes,
+        batch_tokens,
+        MistralResidencyMode::LockedRam,
+    )
+    .map(|report| report.budget)
+}
+
+/// Verifies pre-flight physical memory admission using exact hydrated [`MistralRecipe`] dimensions
+/// and an explicit [`MistralResidencyMode`].
+///
+/// Under [`MistralResidencyMode::AdaptiveZeroCopyNvme`] (when `weights + kv + scratch > limit`)
+/// or [`MistralResidencyMode::ForceZeroCopyNvme`], read-only checkpoint weight bytes are excluded
+/// from `RLIMIT_MEMLOCK` and admission enforces `aligned_kv + aligned_scratch <= limit`.
+///
+/// # Errors
+///
+/// Returns [`K3Error::InsufficientLockableMemory`] if required locked bytes exceed the memlock
+/// ceiling (or [`DEFAULT_MEMLOCK_LIMIT_BYTES`] when `0`).
+pub fn verify_mistral_recipe_admission_with_residency(
+    manifest: &ModelManifest,
+    recipe: &MistralRecipe,
+    limit_memlock_bytes: u64,
+    batch_tokens: usize,
+    mode: MistralResidencyMode,
+) -> Result<ResidencyAdmissionReport, K3Error> {
     let limit = normalize_memlock_limit(limit_memlock_bytes);
-    let profile = if recipe.num_experts.unwrap_or(0) > 0 {
+    let profile = if recipe.architecture.eq_ignore_ascii_case("mistral4")
+        || manifest.architecture_id.eq_ignore_ascii_case("mistral4")
+    {
+        MistralModelProfile::Mistral4MoE
+    } else if recipe.architecture.eq_ignore_ascii_case("sensenova_u1")
+        || manifest
+            .architecture_id
+            .eq_ignore_ascii_case("sensenova_u1")
+    {
+        MistralModelProfile::SenseNovaU1MoE
+    } else if recipe.num_experts.unwrap_or(0) > 0 {
         MistralModelProfile::Mixtral8x7B
     } else {
         classify_mistral_manifest_profile(manifest)
@@ -447,14 +673,23 @@ pub fn verify_mistral_recipe_admission(
         .saturating_mul(u64::try_from(recipe.head_dim).unwrap_or(u64::MAX))
         .saturating_mul(2);
     let kv_bytes_raw = manifest.context_length.saturating_mul(kv_per_token);
+    let scratch_ffn_dim = recipe
+        .shared_ffn_dim
+        .map_or(recipe.ffn_dim, |sh| recipe.ffn_dim.max(sh));
     let scratch_bytes_raw = estimate_mistral_scratch_bytes(
         recipe.hidden_dim,
-        recipe.ffn_dim,
+        scratch_ffn_dim,
         recipe.vocab_size,
         batch_tokens,
     );
 
-    check_memlock_budget(weight_bytes_raw, kv_bytes_raw, scratch_bytes_raw, limit)
+    check_memlock_budget_with_residency(
+        weight_bytes_raw,
+        kv_bytes_raw,
+        scratch_bytes_raw,
+        limit,
+        mode,
+    )
 }
 
 /// Classifies `vocab_size` into a canonical Mistral tokenizer family (`32,000`, `32,768`,
@@ -641,11 +876,15 @@ pub fn validate_gguf_tokenizer_and_lm_head(
 ) -> Result<MistralVocabContract, K3Error> {
     let arch = gguf.architecture();
     let is_llama_moe = arch == "llama" && gguf.metadata().expert_count().is_some_and(|c| c > 0);
-    if !matches!(arch, "mistral" | "mistral3" | "mixtral") && !is_llama_moe {
+    if !matches!(
+        arch,
+        "mistral" | "mistral3" | "mistral4" | "mixtral" | "sensenova_u1"
+    ) && !is_llama_moe
+    {
         return Err(K3Error::CapabilityMismatch {
             architecture: arch.to_owned(),
             reason: format!(
-                "Mistral vocab contract supports 'mistral', 'mistral3', 'mixtral', and llama-tagged MoE, got '{arch}'"
+                "Mistral vocab contract supports 'mistral', 'mistral3', 'mistral4', 'mixtral', 'sensenova_u1', and llama-tagged MoE, got '{arch}'"
             ),
         });
     }
@@ -1107,5 +1346,96 @@ mod tests {
             evaluate_moe_memlock_admission(&llama_mixtral, DEFAULT_MEMLOCK_LIMIT_BYTES),
             Err(K3Error::InsufficientLockableMemory { .. })
         ));
+    }
+
+    #[test]
+    fn test_tiered_nvme_residency_admission_mistral4_and_sensenova_u1_miri() {
+        let mixtral = make_manifest("mixtral", "Q4_K_M", 32_768, 0, Some("mixtral-8x7b"));
+        let mistral4 = make_manifest("mistral4", "BF16", 4096, 40_000_000_000, Some("mistral4"));
+        let sensenova = make_manifest(
+            "sensenova_u1",
+            "Q4_K_M",
+            4096,
+            40_000_000_000,
+            Some("sensenova-u1"),
+        );
+
+        // AdaptiveZeroCopyNvme excludes oversized weights when KV + scratch fit the ceiling.
+        for manifest in [&mixtral, &mistral4, &sensenova] {
+            let report = evaluate_moe_memlock_admission_with_residency(
+                manifest,
+                DEFAULT_MEMLOCK_LIMIT_BYTES,
+                MistralResidencyMode::AdaptiveZeroCopyNvme,
+            )
+            .expect("oversized MoE admitted under AdaptiveZeroCopyNvme");
+            assert_eq!(
+                report.effective_mode,
+                MistralResidencyMode::AdaptiveZeroCopyNvme
+            );
+            assert!(report.weights_excluded_from_memlock);
+            assert_eq!(report.budget.weight_bytes, 0);
+            assert!(report.mapped_weight_bytes > 0);
+            assert!(report.budget.total_required_bytes <= DEFAULT_MEMLOCK_LIMIT_BYTES);
+        }
+
+        // Small checkpoint under AdaptiveZeroCopyNvme stays in LockedRam.
+        let compact = make_manifest("mistral4", "Q4_K_M", 1024, 128 * 1024 * 1024, None);
+        let fit = verify_mistral_admission_with_residency(
+            &compact,
+            DEFAULT_MEMLOCK_LIMIT_BYTES,
+            DEFAULT_MISTRAL_SCRATCH_BYTES,
+            MistralResidencyMode::AdaptiveZeroCopyNvme,
+        )
+        .expect("compact checkpoint fits");
+        assert_eq!(fit.effective_mode, MistralResidencyMode::LockedRam);
+        assert!(!fit.weights_excluded_from_memlock);
+        assert!(fit.budget.weight_bytes >= 128 * 1024 * 1024);
+
+        // ForceZeroCopyNvme always excludes weights even when the model fits in RAM.
+        let forced = verify_mistral_admission_with_residency(
+            &compact,
+            DEFAULT_MEMLOCK_LIMIT_BYTES,
+            DEFAULT_MISTRAL_SCRATCH_BYTES,
+            MistralResidencyMode::ForceZeroCopyNvme,
+        )
+        .expect("forced nvme admission");
+        assert_eq!(
+            forced.effective_mode,
+            MistralResidencyMode::ForceZeroCopyNvme
+        );
+        assert!(forced.weights_excluded_from_memlock);
+        assert_eq!(forced.budget.weight_bytes, 0);
+
+        // All modes fail closed when KV + scratch exceed the bounded memlock ceiling.
+        for mode in [
+            MistralResidencyMode::LockedRam,
+            MistralResidencyMode::AdaptiveZeroCopyNvme,
+            MistralResidencyMode::ForceZeroCopyNvme,
+        ] {
+            let err =
+                verify_mistral_admission_with_residency(&sensenova, 4 * 1024, 16 * 1024, mode)
+                    .expect_err("arena exceeding ceiling must fail closed");
+            assert!(matches!(err, K3Error::InsufficientLockableMemory { .. }));
+        }
+
+        // Recipe-level admission routes mistral4 and sensenova_u1 profiles and respects residency.
+        let mut s_recipe = MistralRecipe::new_sensenova_u1();
+        s_recipe.num_layers = 2;
+        s_recipe.hidden_dim = 64;
+        s_recipe.ffn_dim = 128;
+        s_recipe.n_heads_q = 4;
+        s_recipe.n_heads_kv = 2;
+        s_recipe.head_dim = 16;
+        s_recipe.vocab_size = 64;
+        let rec_report = verify_mistral_recipe_admission_with_residency(
+            &sensenova,
+            &s_recipe,
+            DEFAULT_MEMLOCK_LIMIT_BYTES,
+            1,
+            MistralResidencyMode::AdaptiveZeroCopyNvme,
+        )
+        .expect("sensenova_u1 recipe admission under AdaptiveZeroCopyNvme");
+        assert!(rec_report.weights_excluded_from_memlock);
+        assert_eq!(rec_report.budget.weight_bytes, 0);
     }
 }

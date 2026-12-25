@@ -1,10 +1,13 @@
-//! `jero-arch-mistral`: Mistral, `Mistral3`, and Mixtral architecture recipe for the `SpacemiT` K3 platform.
+//! `jero-arch-mistral`: Mistral, `Mistral3`, `Mistral4`, `Mixtral`, and `SenseNova-U1`
+//! architecture recipe for the `SpacemiT` K3 platform.
 //!
-//! Implements [`jero_core::ArchRecipe`] for `Mistral`, `Mistral3` (`12B`/`24B`), and `Mixtral`
-//! models (`"mistral"`, `"mistral3"`, `"mixtral"`), supporting Sliding Window Attention (`SWA`),
-//! `128-byte`-aligned `RepackedWeight` dense layer caching, zero-copy `3D` `_exps` expert
-//! slicing, Tekken (`131,072`) / `SentencePiece` (`32,000`/`32,768`) vocab contract validation,
-//! and 28 GiB `RLIMIT_MEMLOCK` admission policy enforcement per ADR-023, ADR-024, and ADR-037.
+//! Implements [`jero_core::ArchRecipe`] for `Mistral`, `Mistral3` (`12B`/`24B`), `Mistral4`,
+//! `Mixtral`, and `SenseNova-U1` models (`"mistral"`, `"mistral3"`, `"mistral4"`, `"mixtral"`,
+//! `"sensenova_u1"`), supporting Sliding Window Attention (`SWA`), `128-byte`-aligned
+//! `RepackedWeight` dense layer caching, `BF16` down-projection streaming, zero-copy `3D` `_exps`
+//! expert slicing with shared + routed `MoE` dispatch, Tekken (`131,072`) / `SentencePiece`
+//! (`32,000`/`32,768`) vocab contract validation, and tiered `RLIMIT_MEMLOCK` / zero-copy `NVMe`
+//! residency admission per ADR-023, ADR-024, and ADR-037.
 
 pub mod admission;
 mod kernels_compat;
@@ -17,12 +20,14 @@ mod forward_tests;
 pub use admission::{
     COMPACT_MOE_ADVISORY, DEFAULT_MEMLOCK_LIMIT_BYTES, DEFAULT_MISTRAL_SCRATCH_BYTES,
     MISTRAL_7B_KV_BYTES_PER_TOKEN, MISTRAL3_KV_BYTES_PER_TOKEN, MIXTRAL_KV_BYTES_PER_TOKEN,
-    MemlockBudgetReport, MistralModelProfile, MistralTokenizerFamily, MistralVocabContract,
-    SENTENCEPIECE_VOCAB_32K, SENTENCEPIECE_VOCAB_32K_EXT, TEKKEN_VOCAB_SIZE,
-    classify_mistral_manifest_profile, classify_mistral_vocab_family,
-    estimate_mistral_scratch_bytes, evaluate_moe_memlock_admission, format_mistral_inst_prompt,
+    MemlockBudgetReport, MistralModelProfile, MistralResidencyMode, MistralTokenizerFamily,
+    MistralVocabContract, ResidencyAdmissionReport, SENTENCEPIECE_VOCAB_32K,
+    SENTENCEPIECE_VOCAB_32K_EXT, TEKKEN_VOCAB_SIZE, classify_mistral_manifest_profile,
+    classify_mistral_vocab_family, estimate_mistral_scratch_bytes, evaluate_moe_memlock_admission,
+    evaluate_moe_memlock_admission_with_residency, format_mistral_inst_prompt,
     validate_gguf_tokenizer_and_lm_head, validate_vocab_stop_contract,
-    verify_mistral_admission_with_scratch, verify_mistral_recipe_admission,
+    verify_mistral_admission_with_residency, verify_mistral_admission_with_scratch,
+    verify_mistral_recipe_admission, verify_mistral_recipe_admission_with_residency,
     verify_mixtral_admission,
 };
 pub use recipe::{

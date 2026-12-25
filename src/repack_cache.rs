@@ -1147,6 +1147,11 @@ pub(crate) struct ExpertSlotKeys {
     pub(crate) down_exps: String,
 }
 
+#[inline]
+fn is_down_projection_name(name: &str) -> bool {
+    name.contains(".ffn_down") || name.contains(".down_proj")
+}
+
 /// Pre-built per-layer tensor keys avoiding `format!` allocations during steady-state decode.
 #[derive(Debug, Clone)]
 pub(crate) struct LayerTensorKeys {
@@ -1160,6 +1165,9 @@ pub(crate) struct LayerTensorKeys {
     pub(crate) ffn_up: String,
     pub(crate) ffn_down: String,
     pub(crate) ffn_gate_inp: String,
+    pub(crate) ffn_gate_shexp: String,
+    pub(crate) ffn_up_shexp: String,
+    pub(crate) ffn_down_shexp: String,
     pub(crate) gate_stacked: String,
     pub(crate) up_stacked: String,
     pub(crate) down_stacked: String,
@@ -1179,6 +1187,9 @@ fn build_layer_tensor_keys(num_layers: usize, num_experts: usize) -> Vec<LayerTe
             ffn_up: format!("blk.{layer}.ffn_up.weight"),
             ffn_down: format!("blk.{layer}.ffn_down.weight"),
             ffn_gate_inp: format!("blk.{layer}.ffn_gate_inp.weight"),
+            ffn_gate_shexp: format!("blk.{layer}.ffn_gate_shexp.weight"),
+            ffn_up_shexp: format!("blk.{layer}.ffn_up_shexp.weight"),
+            ffn_down_shexp: format!("blk.{layer}.ffn_down_shexp.weight"),
             gate_stacked: format!("blk.{layer}.ffn_gate_exps.weight"),
             up_stacked: format!("blk.{layer}.ffn_up_exps.weight"),
             down_stacked: format!("blk.{layer}.ffn_down_exps.weight"),
@@ -1292,6 +1303,7 @@ pub struct MistralLayerCache {
     key_geometry: Option<(usize, usize)>,
     cached_inv_freq: Option<(CachedInvFreqKey, Vec<f32>)>,
     prefer_direct_rvv: bool,
+    stream_bf16_down_proj: bool,
     stats: MistralCacheStats,
 }
 
@@ -1320,8 +1332,36 @@ impl MistralLayerCache {
             key_geometry: None,
             cached_inv_freq: None,
             prefer_direct_rvv: false,
+            stream_bf16_down_proj: false,
             stats: MistralCacheStats::default(),
         }
+    }
+
+    /// Configures whether `BF16` FFN/MoE down-projections bypass eager dense `F32` repacking
+    /// and stream directly from borrowed weight bytes.
+    #[must_use]
+    pub const fn with_stream_bf16_down_proj(mut self, enabled: bool) -> Self {
+        self.stream_bf16_down_proj = enabled;
+        self
+    }
+
+    /// Updates the `BF16` FFN/MoE down-projection streaming policy in place.
+    pub const fn set_stream_bf16_down_proj(&mut self, enabled: bool) {
+        self.stream_bf16_down_proj = enabled;
+    }
+
+    /// Returns `true` when `BF16` FFN/MoE down-projections stream directly without eager repack.
+    #[must_use]
+    pub const fn streams_bf16_down_proj(&self) -> bool {
+        self.stream_bf16_down_proj
+    }
+
+    #[inline]
+    fn should_stream_directly(&self, tensor_name: &str, quant: QuantType) -> bool {
+        uses_direct_streaming_fallback(quant)
+            || (self.stream_bf16_down_proj
+                && quant == QuantType::BF16
+                && is_down_projection_name(tensor_name))
     }
 
     /// Returns cached `RoPE` inverse frequencies for step-invariant scaling configs (`None`,
@@ -1469,7 +1509,7 @@ impl MistralLayerCache {
         let remaining_budget = self
             .max_repacked_bytes
             .saturating_sub(self.resident_repacked_bytes);
-        if remaining_budget == 0 || uses_direct_streaming_fallback(tensor.quant()) {
+        if remaining_budget == 0 || self.should_stream_directly(tensor.name(), tensor.quant()) {
             return Ok(None);
         }
         let proj = CachedDenseProjection::from_tensor_with_half_limit(
@@ -1610,6 +1650,11 @@ impl MistralLayerCache {
         self.bind_weights(weights)?;
         let tensor = weights.tensor(tensor_name)?;
         let (rows, cols) = resolve_2d_dims(&tensor, expected_rows, expected_cols)?;
+        if self.max_repacked_bytes == 0 || self.should_stream_directly(tensor_name, tensor.quant())
+        {
+            self.stats.repack_budget_skips += 1;
+            return Ok(CachedProjectionLookup::DirectFallback);
+        }
         let key = WeightCacheKey {
             identity: TensorIdentity::from_view(&tensor),
             rows,
@@ -1621,11 +1666,6 @@ impl MistralLayerCache {
         {
             self.stats.dense_hits += 1;
             return Ok(CachedProjectionLookup::Repacked(Arc::clone(cached_proj)));
-        }
-
-        if self.max_repacked_bytes == 0 || uses_direct_streaming_fallback(tensor.quant()) {
-            self.stats.repack_budget_skips += 1;
-            return Ok(CachedProjectionLookup::DirectFallback);
         }
 
         let proj = Arc::new(CachedDenseProjection::from_tensor_with_half_limit(

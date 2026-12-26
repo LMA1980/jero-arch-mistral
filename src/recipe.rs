@@ -2669,33 +2669,49 @@ fn execute_layer_attention_cached(
     )?;
 
     gemv_pool.invalidate();
-    cache.matvec_dense_decode_pooled(
-        ctx.weights,
-        &keys.attn_q,
-        bufs.q_vec,
-        bufs.attn_norm,
-        scope,
-        Some(gemv_pool),
-        ctx.partitions,
-    )?;
-    cache.matvec_dense_decode_pooled(
-        ctx.weights,
-        &keys.attn_k,
-        bufs.k_vec,
-        bufs.attn_norm,
-        scope,
-        Some(gemv_pool),
-        ctx.partitions,
-    )?;
-    cache.matvec_dense_decode_pooled(
-        ctx.weights,
-        &keys.attn_v,
-        bufs.v_vec,
-        bufs.attn_norm,
-        scope,
-        Some(gemv_pool),
-        ctx.partitions,
-    )?;
+    let fused_ok = {
+        let mut outs: [&mut [f32]; 3] = [bufs.q_vec, bufs.k_vec, bufs.v_vec];
+        cache.try_matvec_fused_raw_decode(
+            ctx.weights,
+            &[
+                keys.attn_q.as_str(),
+                keys.attn_k.as_str(),
+                keys.attn_v.as_str(),
+            ],
+            &mut outs,
+            bufs.attn_norm,
+            Some(gemv_pool),
+        )?
+    };
+    if !fused_ok {
+        cache.matvec_dense_decode_pooled(
+            ctx.weights,
+            &keys.attn_q,
+            bufs.q_vec,
+            bufs.attn_norm,
+            scope,
+            Some(gemv_pool),
+            ctx.partitions,
+        )?;
+        cache.matvec_dense_decode_pooled(
+            ctx.weights,
+            &keys.attn_k,
+            bufs.k_vec,
+            bufs.attn_norm,
+            scope,
+            Some(gemv_pool),
+            ctx.partitions,
+        )?;
+        cache.matvec_dense_decode_pooled(
+            ctx.weights,
+            &keys.attn_v,
+            bufs.v_vec,
+            bufs.attn_norm,
+            scope,
+            Some(gemv_pool),
+            ctx.partitions,
+        )?;
+    }
 
     apply_norm_rope_inplace(bufs.q_vec, ctx.geom.head_dim, ctx.pos, ctx.inv_freq)?;
     apply_norm_rope_inplace(bufs.k_vec, ctx.geom.head_dim, ctx.pos, ctx.inv_freq)?;

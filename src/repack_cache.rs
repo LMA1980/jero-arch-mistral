@@ -1800,6 +1800,148 @@ impl MistralLayerCache {
     }
 
     #[expect(
+        clippy::too_many_lines,
+        reason = "validates 2-4 streaming tensors and dispatches zero-copy Q8_0/Q8_K grouped GEMV"
+    )]
+    pub(crate) fn try_matvec_fused_raw_decode(
+        &mut self,
+        weights: &dyn ModelWeights,
+        tensor_names: &[&str],
+        outputs: &mut [&mut [f32]],
+        input: &[f32],
+        pool: Option<&mut DecodeGemvScratch<'_>>,
+    ) -> Result<bool, K3Error> {
+        #[cfg(any(not(feature = "with-kernels"), miri))]
+        {
+            let _ = (weights, tensor_names, outputs, input, pool);
+            return Ok(false);
+        }
+        #[cfg(all(feature = "with-kernels", not(miri)))]
+        {
+            if self.max_repacked_bytes == 0 {
+                return Ok(false);
+            }
+            let Some(scratch) = pool else {
+                return Ok(false);
+            };
+            let n = tensor_names.len();
+            let cols = input.len();
+            if cols == 0 || !(2..=4).contains(&n) || n != outputs.len() {
+                return Ok(false);
+            }
+            let mut raw_slices: [&[u8]; 4] = [&[]; 4];
+            let mut row_counts: [usize; 4] = [0; 4];
+            let mut quants: [QuantType; 4] = [QuantType::F32; 4];
+            for (idx, &name) in tensor_names.iter().enumerate() {
+                let Ok(tv) = weights.tensor(name) else {
+                    return Ok(false);
+                };
+                let q = tv.quant();
+                if !self.prefer_direct_rvv && !self.should_stream_directly(name, q) {
+                    return Ok(false);
+                }
+                let rows = outputs[idx].len();
+                if rows == 0 || resolve_2d_dims(&tv, rows, cols).is_err() {
+                    return Ok(false);
+                }
+                let blk_elems = q.block_elements();
+                let blk_bytes = q.block_bytes();
+                if blk_elems == 0 || cols % blk_elems != 0 {
+                    return Ok(false);
+                }
+                let needed = rows
+                    .saturating_mul(cols / blk_elems)
+                    .saturating_mul(blk_bytes);
+                let raw = tv.as_bytes();
+                if raw.len() < needed {
+                    return Ok(false);
+                }
+                raw_slices[idx] = &raw[..needed];
+                row_counts[idx] = rows;
+                quants[idx] = q;
+            }
+
+            let q0 = quants[0];
+            if matches!(q0, QuantType::Q4_0 | QuantType::Q5_0 | QuantType::Q8_0)
+                && quants[..n].iter().all(|&q| q == q0)
+            {
+                let Some(x_q8) = scratch.ensure_q8_0(input)? else {
+                    return Ok(false);
+                };
+                self.bind_weights(weights)?;
+                match outputs {
+                    [o0, o1] => {
+                        let mut specs = [
+                            (&mut **o0, raw_slices[0], row_counts[0]),
+                            (&mut **o1, raw_slices[1], row_counts[1]),
+                        ];
+                        jero_kernels_rvv::gemv_prequant_group_q8_0(&mut specs, q0, x_q8)?;
+                    }
+                    [o0, o1, o2] => {
+                        let mut specs = [
+                            (&mut **o0, raw_slices[0], row_counts[0]),
+                            (&mut **o1, raw_slices[1], row_counts[1]),
+                            (&mut **o2, raw_slices[2], row_counts[2]),
+                        ];
+                        jero_kernels_rvv::gemv_prequant_group_q8_0(&mut specs, q0, x_q8)?;
+                    }
+                    [o0, o1, o2, o3] => {
+                        let mut specs = [
+                            (&mut **o0, raw_slices[0], row_counts[0]),
+                            (&mut **o1, raw_slices[1], row_counts[1]),
+                            (&mut **o2, raw_slices[2], row_counts[2]),
+                            (&mut **o3, raw_slices[3], row_counts[3]),
+                        ];
+                        jero_kernels_rvv::gemv_prequant_group_q8_0(&mut specs, q0, x_q8)?;
+                    }
+                    _ => return Ok(false),
+                }
+                return Ok(true);
+            }
+
+            if quants[..n]
+                .iter()
+                .all(|&q| matches!(q, QuantType::Q4_K_M | QuantType::Q5_K | QuantType::Q6_K))
+            {
+                let Some(x_q8k) = scratch.ensure_q8_k(input)? else {
+                    return Ok(false);
+                };
+                self.bind_weights(weights)?;
+                match outputs {
+                    [o0, o1] => {
+                        let mut specs = [
+                            (&mut **o0, raw_slices[0], row_counts[0], quants[0]),
+                            (&mut **o1, raw_slices[1], row_counts[1], quants[1]),
+                        ];
+                        jero_kernels_rvv::gemv_prequant_group_q8k(&mut specs, x_q8k)?;
+                    }
+                    [o0, o1, o2] => {
+                        let mut specs = [
+                            (&mut **o0, raw_slices[0], row_counts[0], quants[0]),
+                            (&mut **o1, raw_slices[1], row_counts[1], quants[1]),
+                            (&mut **o2, raw_slices[2], row_counts[2], quants[2]),
+                        ];
+                        jero_kernels_rvv::gemv_prequant_group_q8k(&mut specs, x_q8k)?;
+                    }
+                    [o0, o1, o2, o3] => {
+                        let mut specs = [
+                            (&mut **o0, raw_slices[0], row_counts[0], quants[0]),
+                            (&mut **o1, raw_slices[1], row_counts[1], quants[1]),
+                            (&mut **o2, raw_slices[2], row_counts[2], quants[2]),
+                            (&mut **o3, raw_slices[3], row_counts[3], quants[3]),
+                        ];
+                        jero_kernels_rvv::gemv_prequant_group_q8k(&mut specs, x_q8k)?;
+                    }
+                    _ => return Ok(false),
+                }
+                return Ok(true);
+            }
+
+            Ok(false)
+        }
+    }
+
+    #[expect(
         clippy::too_many_arguments,
         reason = "decode GEMV coordinates cache, weights, scratch scope, reusable pool, and worker partitions"
     )]

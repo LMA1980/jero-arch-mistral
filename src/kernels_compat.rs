@@ -10,9 +10,8 @@ pub use jero_kernels_rvv::RopeScalingConfig;
 use jero_kernels_rvv::{
     AttentionMaskConfig, BaselineKernel, BlockQ8_0, BlockQ8K, PreQuantizedInput, VectorKernel,
     bf16_to_f32_finite_fast, dequantize_row_bytes, dequantize_token_row, f16_to_f32_finite_fast,
-    gqa_causal_attention_prefill_f32, gqa_causal_attention_with_scratch_f32,
-    matmul_prequant_q8_parallel, swiglu_f32, vec_dot_bf16, vec_dot_f16, vec_dot_q4_0, vec_dot_q5_k,
-    vec_dot_q6_k, vec_dot_q8_0,
+    gqa_causal_attention_prefill_f32, gqa_causal_attention_with_scratch_f32, swiglu_f32,
+    vec_dot_bf16, vec_dot_f16, vec_dot_q4_0, vec_dot_q5_k, vec_dot_q6_k, vec_dot_q8_0,
 };
 #[cfg(all(feature = "with-kernels", not(miri)))]
 use jero_kernels_rvv::{
@@ -20,8 +19,8 @@ use jero_kernels_rvv::{
     gemv_iq2_xs_q8_k, gemv_iq2_xxs_q8_k, gemv_iq3_s_q8_k, gemv_iq3_xxs_q8_k, gemv_iq4_nl_q8_0,
     gemv_iq4_xs_q8_k, gemv_q2_k_q8_k, gemv_q3_k_q8_k, gemv_q4_0_q8_0, gemv_q4_1_q8_0,
     gemv_q4_k_q8_k, gemv_q5_0_q8_0, gemv_q5_1_q8_0, gemv_q5_k_q8_k, gemv_q6_k_q8_k, gemv_q8_0_q8_0,
-    matvec_prequant_q4_0, matvec_prequant_q4_k, matvec_prequant_q5_k, matvec_prequant_q6_k,
-    matvec_prequant_q8_0, quantize_row_q8_0_f32, quantize_row_q8_k,
+    matmul_prequant_q8_parallel, matvec_prequant_q4_0, matvec_prequant_q4_k, matvec_prequant_q5_k,
+    matvec_prequant_q6_k, matvec_prequant_q8_0, quantize_row_q8_0_f32, quantize_row_q8_k,
 };
 
 /// Rotary position embedding scaling configurations.
